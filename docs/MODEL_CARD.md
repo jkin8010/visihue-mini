@@ -28,6 +28,7 @@ English | [简体中文](MODEL_CARD.zh-CN.md)
 [![Hugging Face Spaces](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Spaces-FFD21E.svg)](https://huggingface.co/spaces/jkin8010/visihue-mini)
 [![ModelScope Models](https://img.shields.io/badge/ModelScope-Models-624AFF.svg)](https://modelscope.cn/models/jkin8010/visihue-mini)
 [![ModelScope Studios](https://img.shields.io/badge/ModelScope-Studios-624AFF.svg)](https://modelscope.cn/studios/jkin8010/visihue-mini)
+[![GitHub Repository](https://img.shields.io/badge/GitHub-visihue--mini-181717?logo=github)](https://github.com/jkin8010/visihue-mini)
 ![Version: 0.1.0](https://img.shields.io/badge/release-v0.1.0-0F6B62.svg)
 
 **visihue-mini v0.1.0** is a compact **97.62 M** parameter high-resolution (`1024 × 1024`) image matting and dichotomous segmentation model trained in pure Rust on [Burn](https://github.com/tracel-ai/burn) and shipped as self-contained **ONNX** graphs (`FP32`, `FP16 W16A32`, and `Per-Channel INT8 W8A32`) for zero-dependency deployment on **ONNX Runtime** (CUDA & CPU).
