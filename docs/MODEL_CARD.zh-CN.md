@@ -31,6 +31,7 @@ base_model: facebook/dinov3-vitb16-pretrain-lvd1689m
 [![Hugging Face Spaces](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Spaces-FFD21E.svg)](https://huggingface.co/spaces/jkin8010/visihue-mini)
 [![ModelScope Models](https://img.shields.io/badge/ModelScope-%E6%A8%A1%E5%9E%8B%E5%BA%93-624AFF.svg)](https://modelscope.cn/models/jkin8010/visihue-mini)
 [![ModelScope Studios](https://img.shields.io/badge/ModelScope-%E5%88%9B%E7%A9%BA%E9%97%B4-624AFF.svg)](https://modelscope.cn/studios/jkin8010/visihue-mini)
+[![开源项目](https://img.shields.io/badge/%E5%BC%80%E6%BA%90%E9%A1%B9%E7%9B%AE-visihue--mini-181717?logo=github)](https://github.com/jkin8010/visihue-mini)
 ![Version: 0.1.0](https://img.shields.io/badge/release-v0.1.0-0F6B62.svg)
 
 **visihue-mini v0.1.0** 是一个参数量仅 **97.62 M** 的高分辨率（`1024 × 1024`）图像抠图（Image Matting）与高精度二分前景分割模型，基于纯 Rust 深度学习框架 [Burn](https://github.com/tracel-ai/burn) 训练，并以独立自包含的 **ONNX** 计算图（提供 `FP32`、`FP16 W16A32` 与 `逐通道 INT8 W8A32` 三档精度）发布，可通过 **ONNX Runtime** 在 CUDA 与 CPU 上零训练框架依赖直接部署。
