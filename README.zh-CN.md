@@ -239,7 +239,7 @@ cargo test --features onnx
 scripts/acceptance.sh --level smoke
 ```
 
-后续版本规划与真实场景评测问题归档见 [docs/ROADMAP.md](docs/ROADMAP.md)；参与贡献与分支规范见 [CONTRIBUTING.md](CONTRIBUTING.md)、[docs/BRANCHING.md](docs/BRANCHING.md)、[ACCEPTANCE.md](ACCEPTANCE.md) 与 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)。
+参与贡献与分支规范见 [CONTRIBUTING.md](CONTRIBUTING.md)、[docs/BRANCHING.md](docs/BRANCHING.md)、[ACCEPTANCE.md](ACCEPTANCE.md) 与 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)。
 
 ## 引用与致谢
 
