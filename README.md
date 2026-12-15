@@ -237,7 +237,7 @@ cargo test --features onnx
 scripts/acceptance.sh --level smoke
 ```
 
-See [docs/ROADMAP.md](docs/ROADMAP.md) (post-`v0.1.0` real-scene evaluation findings & next-version roadmap), [CONTRIBUTING.md](CONTRIBUTING.md), [docs/BRANCHING.md](docs/BRANCHING.md), [ACCEPTANCE.md](ACCEPTANCE.md), and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md), [docs/BRANCHING.md](docs/BRANCHING.md), [ACCEPTANCE.md](ACCEPTANCE.md), and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 
 ## Citation & Acknowledgements
 
