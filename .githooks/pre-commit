@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Reject direct commits to main/dev and unformatted Rust.
+set -uo pipefail
+
+branch=$(git rev-parse --abbrev-ref HEAD)
+case "$branch" in
+  main|dev)
+    echo "refuse: direct commit on '$branch'. Branch from dev: git switch -c feature/<slug> dev" >&2
+    exit 1
+    ;;
+esac
+
+if git diff --cached --name-only | grep -q '\.rs$'; then
+  if ! cargo fmt --all -- --check >/dev/null 2>&1; then
+    echo "refuse: rustfmt diff. Run: cargo fmt --all" >&2
+    exit 1
+  fi
+fi

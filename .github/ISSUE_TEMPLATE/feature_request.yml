@@ -1,0 +1,39 @@
+name: Feature request
+description: New capability or a change to current behaviour.
+labels: [feature]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What the project cannot do today
+      description: Concrete command or workflow that is blocked.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behaviour
+      description: CLI surface, config field or tensor contract involved, if any.
+    validations:
+      required: true
+  - type: dropdown
+    id: scope
+    attributes:
+      label: Touches
+      multiple: true
+      options:
+        - model
+        - training
+        - data
+        - CLI defaults
+        - ONNX export
+        - docs
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: How acceptance should cover it
+      description: Which gate in ACCEPTANCE.md would change, and what a passing run looks like.
+    validations:
+      required: false

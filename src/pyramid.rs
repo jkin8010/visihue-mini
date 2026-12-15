@@ -1,0 +1,814 @@
+//! Six-scale BiRefNet-V2-style decoder: S/32 -> S/16 -> S/8 -> S/4 -> S/2 -> S
+//! (32 -> 64 -> 128 -> 256 -> 512 -> 1024 at 1024²).
+//!
+//! Combines four DINOv3 intermediate layers with lossless Space-to-Depth (`pixel_unshuffle`) detail
+//! injection, analytical high-frequency edge channels (RGB high-pass + Sobel Gx/Gy), multi-scale
+//! dilated shallow branches (`d=1, 2, 4`) at S/4 and S/2 to bridge ViT-B/16's single-scale patch
+//! bottleneck, Semantically Guided Gates (`ConvSgg`), Dual-Branch blocks, and learned full-channel
+//! boundary residual attention (BiRefNet-V2 §III-B/C/D).
+
+use burn::module::{Module, Param};
+use burn::nn::conv::{Conv2d, Conv2dConfig};
+use burn::nn::{Initializer, LayerNorm, LayerNormConfig, Linear, LinearConfig, PaddingConfig2d};
+use burn::tensor::{Device, Tensor, TensorData, activation};
+
+use crate::head::upsample;
+
+fn conv2d(in_ch: usize, out_ch: usize, k: usize, pad: usize, device: &Device) -> Conv2d {
+    Conv2dConfig::new([in_ch, out_ch], [k, k])
+        .with_padding(PaddingConfig2d::Explicit(pad, pad, pad, pad))
+        .init(device)
+}
+
+fn conv2d_dilated(
+    in_ch: usize,
+    out_ch: usize,
+    k: usize,
+    dilation: usize,
+    pad: usize,
+    device: &Device,
+) -> Conv2d {
+    // Keep `groups == 1` so burn-cubecl 0.22 uses Tensor Core ImplicitGemm for forward, dgrad, and
+    // wgrad (grouped/depthwise convs fall back to a [H_out, W_out] direct conv in wgrad on CUDA).
+    Conv2dConfig::new([in_ch, out_ch], [k, k])
+        .with_dilation([dilation, dilation])
+        .with_padding(PaddingConfig2d::Explicit(pad, pad, pad, pad))
+        .init(device)
+}
+
+/// Channels-last LayerNorm over `[B, C, H, W]`.
+#[derive(Module, Debug)]
+pub struct LayerNorm2d {
+    norm: LayerNorm,
+}
+
+impl LayerNorm2d {
+    pub fn new(channels: usize, device: &Device) -> Self {
+        Self {
+            norm: LayerNormConfig::new(channels).init(device),
+        }
+    }
+
+    pub fn forward(&self, x: Tensor<4>) -> Tensor<4> {
+        self.norm
+            .forward(x.permute([0, 2, 3, 1]))
+            .permute([0, 3, 1, 2])
+    }
+}
+
+/// Conv2d + LayerNorm2d + GELU building block.
+#[derive(Module, Debug)]
+struct ConvNormAct {
+    conv: Conv2d,
+    ln: LayerNorm2d,
+}
+
+impl ConvNormAct {
+    fn new(conv: Conv2d, out_ch: usize, device: &Device) -> Self {
+        Self {
+            conv,
+            ln: LayerNorm2d::new(out_ch, device),
+        }
+    }
+
+    fn k1(in_ch: usize, out_ch: usize, device: &Device) -> Self {
+        Self::new(conv2d(in_ch, out_ch, 1, 0, device), out_ch, device)
+    }
+
+    fn k3(in_ch: usize, out_ch: usize, device: &Device) -> Self {
+        Self::new(conv2d(in_ch, out_ch, 3, 1, device), out_ch, device)
+    }
+
+    fn forward(&self, x: Tensor<4>) -> Tensor<4> {
+        activation::gelu(self.ln.forward(self.conv.forward(x)))
+    }
+}
+
+/// Space-to-Depth (`pixel_unshuffle`): `[B, C, H, W] -> [B, C*r*r, H/r, W/r]`.
+pub fn pixel_unshuffle(x: Tensor<4>, factor: usize) -> Tensor<4> {
+    if factor == 1 {
+        return x;
+    }
+    let [b, c, h, w] = x.dims();
+    debug_assert!(h.is_multiple_of(factor) && w.is_multiple_of(factor));
+    let (h2, w2) = (h / factor, w / factor);
+    x.reshape([b, c, h2, factor, w2, factor])
+        .permute([0, 1, 3, 5, 2, 4])
+        .reshape([b, c * factor * factor, h2, w2])
+}
+
+/// Multi-dilation ASPP squeeze at S/32 plus FiLM conditioning from the looped foreground query.
+#[derive(Module, Debug)]
+struct AsppSqueeze {
+    branches: Vec<ConvNormAct>,
+    fuse: ConvNormAct,
+    query_film: Linear,
+}
+
+impl AsppSqueeze {
+    fn new(channels: usize, d_model: usize, device: &Device) -> Self {
+        let br = channels / 4;
+        let dilated = |d: usize| {
+            let c = Conv2dConfig::new([channels, br], [3, 3])
+                .with_dilation([d, d])
+                .with_padding(PaddingConfig2d::Explicit(d, d, d, d))
+                .init(device);
+            ConvNormAct::new(c, br, device)
+        };
+        Self {
+            branches: vec![
+                ConvNormAct::k1(channels, br, device),
+                dilated(2),
+                dilated(4),
+            ],
+            fuse: ConvNormAct::k1(br * 3, channels, device),
+            query_film: LinearConfig::new(d_model, channels * 2)
+                .with_initializer(Initializer::Normal {
+                    mean: 0.0,
+                    std: 0.02,
+                })
+                .init(device),
+        }
+    }
+
+    fn forward(&self, x: Tensor<4>, fg_query: Tensor<2>) -> Tensor<4> {
+        let [b, c, _, _] = x.dims();
+        let outs: Vec<Tensor<4>> = self
+            .branches
+            .iter()
+            .map(|br| br.forward(x.clone()))
+            .collect();
+        let x = x + self.fuse.forward(Tensor::cat(outs, 1));
+        let film = self.query_film.forward(fg_query);
+        let gamma = film.clone().narrow(1, 0, c).reshape([b, c, 1, 1]);
+        let beta = film.narrow(1, c, c).reshape([b, c, 1, 1]);
+        x * (gamma + 1.0) + beta
+    }
+}
+
+/// Frozen analytical high-frequency extractor: concatenates RGB (3ch) with per-channel RGB
+/// high-pass (3ch: `c - avg_8_neighbors(c)`) and luminance Sobel `(Gx, Gy)` (2ch) -> 8ch total.
+/// Implemented as a single non-trainable `Conv2d(3 -> 5, k=3, groups=1)` so ONNX export lowers it
+/// cleanly to one standard `Conv` node while exposing 1px whiskers, spokes, and grille ribs at
+/// step 0 without waiting for random convs to invent derivative filters.
+#[derive(Module, Debug)]
+struct HighFreqFilter {
+    conv: Conv2d,
+}
+
+impl HighFreqFilter {
+    const OUT_CH: usize = 8;
+
+    fn new(device: &Device) -> Self {
+        let mut conv = Conv2dConfig::new([3, 5], [3, 3])
+            .with_padding(PaddingConfig2d::Explicit(1, 1, 1, 1))
+            .with_bias(false)
+            .init(device);
+
+        // Weight layout: [out_ch=5, in_ch=3, kh=3, kw=3]
+        let mut w = vec![0.0f32; 5 * 3 * 3 * 3];
+        let mut set = |o: usize, c: usize, y: usize, x: usize, v: f32| {
+            w[((o * 3 + c) * 3 + y) * 3 + x] = v;
+        };
+
+        // Channels 0..3: per-channel RGB high-pass (center +1.0, 8 neighbors -1/8).
+        for ch in 0..3 {
+            for y in 0..3 {
+                for x in 0..3 {
+                    let v = if y == 1 && x == 1 { 1.0 } else { -0.125 };
+                    set(ch, ch, y, x, v);
+                }
+            }
+        }
+
+        // Channels 3..5: luminance Sobel Gx and Gy (scaled by 1/4 for O(1) magnitude).
+        let luma = [0.299f32, 0.587, 0.114];
+        let sobel_x = [[-1.0f32, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]];
+        let sobel_y = [[-1.0f32, -2.0, -1.0], [0.0, 0.0, 0.0], [1.0, 2.0, 1.0]];
+        for (c, &lc) in luma.iter().enumerate() {
+            for y in 0..3 {
+                for x in 0..3 {
+                    set(3, c, y, x, sobel_x[y][x] * 0.25 * lc);
+                    set(4, c, y, x, sobel_y[y][x] * 0.25 * lc);
+                }
+            }
+        }
+
+        let kernel = Tensor::<4>::from_data(TensorData::new(w, [5, 3, 3, 3]), device);
+        conv.weight = Param::from_tensor(kernel).set_require_grad(false);
+        Self { conv }
+    }
+
+    fn forward(&self, image: Tensor<4>) -> Tensor<4> {
+        let hf = self.conv.forward(image.clone());
+        Tensor::cat(vec![image, hf], 1)
+    }
+}
+
+/// Lossless Space-to-Depth inward reference (BiRefNet-V2 §III-B1/B2).
+#[derive(Module, Debug)]
+struct InwardRefBlock {
+    factor: usize,
+    compress: Option<ConvNormAct>,
+    conv1: ConvNormAct,
+    conv2: ConvNormAct,
+}
+
+impl InwardRefBlock {
+    fn new(factor: usize, out_ch: usize, device: &Device) -> Self {
+        let raw_ch = 3 * factor * factor;
+        let (compress, c1_in) = if raw_ch > 64 {
+            (Some(ConvNormAct::k1(raw_ch, out_ch, device)), out_ch)
+        } else {
+            (None, raw_ch)
+        };
+        Self {
+            factor,
+            compress,
+            conv1: ConvNormAct::k3(c1_in, out_ch, device),
+            conv2: ConvNormAct::k3(out_ch, out_ch, device),
+        }
+    }
+
+    fn forward(&self, image: Tensor<4>) -> Tensor<4> {
+        let mut x = pixel_unshuffle(image, self.factor);
+        if let Some(c) = &self.compress {
+            x = c.forward(x);
+        }
+        self.conv2.forward(self.conv1.forward(x))
+    }
+}
+
+/// Multi-scale dilated high-frequency shallow branch for S/4 (256²) and S/2 (512²).
+/// Packs `[RGB, HighFreq]` (8ch) losslessly via `pixel_unshuffle(factor)`, then extracts local,
+/// medium, and wide-context structure via parallel `d=1, 2, 4` dilated 3x3 convolutions (`groups=1`
+/// for CUDA Tensor Core ImplicitGemm). Bridges ViT-B/16's 16x16 patch bottleneck so 1px whiskers,
+/// bicycle spokes, and honeycomb grille cells get wide spatial context before semantic gating.
+#[derive(Module, Debug)]
+struct MultiScaleDetailBlock {
+    factor: usize,
+    stem: ConvNormAct,
+    br_d1: ConvNormAct,
+    br_d2: ConvNormAct,
+    br_d4: ConvNormAct,
+    fuse: ConvNormAct,
+    refine: ConvNormAct,
+}
+
+impl MultiScaleDetailBlock {
+    fn new(in_ch: usize, factor: usize, out_ch: usize, device: &Device) -> Self {
+        let raw_ch = in_ch * factor * factor;
+        let br_ch = (out_ch / 2).max(16);
+        let dilated = |d: usize| {
+            ConvNormAct::new(
+                conv2d_dilated(out_ch, br_ch, 3, d, d, device),
+                br_ch,
+                device,
+            )
+        };
+        Self {
+            factor,
+            stem: ConvNormAct::k1(raw_ch, out_ch, device),
+            br_d1: dilated(1),
+            br_d2: dilated(2),
+            br_d4: dilated(4),
+            fuse: ConvNormAct::k1(br_ch * 3, out_ch, device),
+            refine: ConvNormAct::k3(out_ch, out_ch, device),
+        }
+    }
+
+    fn forward(&self, rgb_hf: Tensor<4>) -> Tensor<4> {
+        let base = self.stem.forward(pixel_unshuffle(rgb_hf, self.factor));
+        let ms = Tensor::cat(
+            vec![
+                self.br_d1.forward(base.clone()),
+                self.br_d2.forward(base.clone()),
+                self.br_d4.forward(base.clone()),
+            ],
+            1,
+        );
+        self.refine.forward(base + self.fuse.forward(ms))
+    }
+}
+
+/// Full-resolution (S x S) detail extractor over `[RGB, HighFreq]` with dilated context (`d=2`).
+#[derive(Module, Debug)]
+struct FullResDetailBlock {
+    conv1: ConvNormAct,
+    dilated: ConvNormAct,
+    conv2: ConvNormAct,
+}
+
+impl FullResDetailBlock {
+    fn new(in_ch: usize, out_ch: usize, device: &Device) -> Self {
+        Self {
+            conv1: ConvNormAct::k3(in_ch, out_ch, device),
+            dilated: ConvNormAct::new(
+                conv2d_dilated(out_ch, out_ch, 3, 2, 2, device),
+                out_ch,
+                device,
+            ),
+            conv2: ConvNormAct::k3(out_ch, out_ch, device),
+        }
+    }
+
+    fn forward(&self, rgb_hf: Tensor<4>) -> Tensor<4> {
+        let x = self.conv1.forward(rgb_hf);
+        let x = x.clone() + self.dilated.forward(x);
+        self.conv2.forward(x)
+    }
+}
+
+/// Semantically Guided Gate (Conv SGG, BiRefNet-V2 §III-B3).
+#[derive(Module, Debug)]
+struct ConvSgg {
+    sem_proj: Conv2d,
+    sem_ln: LayerNorm2d,
+    det_proj: Conv2d,
+    det_ln: LayerNorm2d,
+    gate_pw: Conv2d,
+    gate_dw: Conv2d,
+}
+
+impl ConvSgg {
+    fn new(sem_ch: usize, det_ch: usize, device: &Device) -> Self {
+        Self {
+            sem_proj: conv2d(sem_ch + 1, det_ch, 1, 0, device),
+            sem_ln: LayerNorm2d::new(det_ch, device),
+            det_proj: conv2d(det_ch, det_ch, 1, 0, device),
+            det_ln: LayerNorm2d::new(det_ch, device),
+            gate_pw: conv2d(det_ch, det_ch, 1, 0, device),
+            gate_dw: conv2d(det_ch, det_ch, 3, 1, device),
+        }
+    }
+
+    fn forward(&self, sem: Tensor<4>, detail: Tensor<4>, fg_prob: Tensor<4>) -> Tensor<4> {
+        let s = self
+            .sem_ln
+            .forward(self.sem_proj.forward(Tensor::cat(vec![sem, fg_prob], 1)));
+        let d = self.det_ln.forward(self.det_proj.forward(detail.clone()));
+        let u = activation::gelu(s + d);
+        // Biased open (+1.0 -> sigmoid ≈ 0.73) at init so detail gradients flow from step 0.
+        let logits = self.gate_pw.forward(u.clone()) + self.gate_dw.forward(u) + 1.0;
+        detail * activation::sigmoid(logits)
+    }
+}
+
+/// Dual-Branch Decoder Block (BiRefNet-V2 §III-C):
+/// 3x3 boundary branch + large-receptive-field dilated LKA context branch (17x17 RF on a compact
+/// 32ch subspace so every conv stays `groups == 1` for CUDA Tensor Core ImplicitGemm).
+#[derive(Module, Debug)]
+struct DualBranchBlock {
+    in_proj: ConvNormAct,
+    b_conv1: ConvNormAct,
+    b_conv2: Conv2d,
+    b_ln2: LayerNorm2d,
+    c_ln: LayerNorm2d,
+    c_pw1: Conv2d,
+    lka_1: Conv2d,
+    lka_2: Conv2d,
+    lka_pw: Conv2d,
+    c_pw2: Conv2d,
+    fuse_gate: Conv2d,
+    fuse_res: Conv2d,
+    out_conv: Conv2d,
+    out_ln: LayerNorm2d,
+    skip_conv: Conv2d,
+    skip_ln: LayerNorm2d,
+}
+
+impl DualBranchBlock {
+    fn new(in_ch: usize, out_ch: usize, mid_ch: usize, device: &Device) -> Self {
+        let lka_ch = (mid_ch / 2).max(16);
+        Self {
+            in_proj: ConvNormAct::k1(in_ch, mid_ch, device),
+            b_conv1: ConvNormAct::k3(mid_ch, mid_ch, device),
+            b_conv2: conv2d(mid_ch, mid_ch, 3, 1, device),
+            b_ln2: LayerNorm2d::new(mid_ch, device),
+            c_ln: LayerNorm2d::new(mid_ch, device),
+            c_pw1: conv2d(mid_ch, lka_ch, 1, 0, device),
+            lka_1: conv2d_dilated(lka_ch, lka_ch, 5, 1, 2, device),
+            lka_2: conv2d_dilated(lka_ch, lka_ch, 5, 3, 6, device),
+            lka_pw: conv2d(lka_ch, lka_ch, 1, 0, device),
+            c_pw2: conv2d(lka_ch, mid_ch, 1, 0, device),
+            fuse_gate: conv2d(mid_ch * 2, mid_ch, 1, 0, device),
+            fuse_res: conv2d(mid_ch * 2, mid_ch, 1, 0, device),
+            out_conv: conv2d(mid_ch, out_ch, 3, 1, device),
+            out_ln: LayerNorm2d::new(out_ch, device),
+            skip_conv: conv2d(in_ch, out_ch, 1, 0, device),
+            skip_ln: LayerNorm2d::new(out_ch, device),
+        }
+    }
+
+    fn forward(&self, x: Tensor<4>) -> Tensor<4> {
+        let mid = self.in_proj.forward(x.clone());
+        let b = self
+            .b_ln2
+            .forward(self.b_conv2.forward(self.b_conv1.forward(mid.clone())));
+        let z = activation::gelu(self.c_pw1.forward(self.c_ln.forward(mid.clone())));
+        let attn = self
+            .lka_pw
+            .forward(self.lka_2.forward(self.lka_1.forward(z.clone())));
+        let c = mid + self.c_pw2.forward(z * attn);
+        let bc = Tensor::cat(vec![b.clone(), c.clone()], 1);
+        let gf = activation::sigmoid(self.fuse_gate.forward(bc.clone()));
+        let fused =
+            gf.clone() * b + (gf.neg().add_scalar(1.0)) * c + self.fuse_res.forward(bc) * 0.1;
+        let out = self.out_ln.forward(self.out_conv.forward(fused));
+        let skip = self.skip_ln.forward(self.skip_conv.forward(x));
+        activation::gelu(out + skip)
+    }
+}
+
+/// Learned outward boundary stream with full-channel residual attention (BiRefNet-V2 §III-D2/D3).
+#[derive(Module, Debug)]
+struct BoundaryRef {
+    pw: ConvNormAct,
+    spatial: ConvNormAct,
+    edge_head: Conv2d,
+    attn_head: Conv2d,
+}
+
+impl BoundaryRef {
+    fn new(ch: usize, device: &Device) -> Self {
+        let hidden = 16;
+        Self {
+            pw: ConvNormAct::k1(ch, hidden, device),
+            spatial: ConvNormAct::k3(hidden, hidden, device),
+            edge_head: conv2d(hidden, 1, 1, 0, device),
+            attn_head: conv2d(hidden + 1, ch, 1, 0, device),
+        }
+    }
+
+    fn forward(&self, y: Tensor<4>) -> (Tensor<4>, Tensor<4>) {
+        let h = self.spatial.forward(self.pw.forward(y.clone()));
+        let edge_logit = self.edge_head.forward(h.clone());
+        let edge_prob = activation::sigmoid(edge_logit.clone());
+        let attn = activation::sigmoid(self.attn_head.forward(Tensor::cat(vec![h, edge_prob], 1)));
+        (y * (attn + 1.0), edge_logit)
+    }
+}
+
+/// One decoding stage (S/32, S/16, S/8, or S/4): S2D -> SGG -> DualBranch -> optional BoundaryRef -> aux head.
+#[derive(Module, Debug)]
+struct PyramidStage {
+    ir: InwardRefBlock,
+    sgg: ConvSgg,
+    db: DualBranchBlock,
+    boundary: Option<BoundaryRef>,
+    aux: Conv2d,
+}
+
+impl PyramidStage {
+    fn new(
+        factor: usize,
+        sem_ch: usize,
+        out_ch: usize,
+        det_ch: usize,
+        mid_ch: usize,
+        with_boundary: bool,
+        device: &Device,
+    ) -> Self {
+        Self {
+            ir: InwardRefBlock::new(factor, det_ch, device),
+            sgg: ConvSgg::new(sem_ch, det_ch, device),
+            db: DualBranchBlock::new(sem_ch + det_ch, out_ch, mid_ch, device),
+            boundary: with_boundary.then(|| BoundaryRef::new(out_ch, device)),
+            aux: conv2d(out_ch, 1, 1, 0, device),
+        }
+    }
+
+    fn forward(
+        &self,
+        sem: Tensor<4>,
+        image: Tensor<4>,
+        fg_prob: Tensor<4>,
+    ) -> (Tensor<4>, Tensor<4>, Option<Tensor<4>>) {
+        let detail = self.ir.forward(image);
+        let gated = self.sgg.forward(sem.clone(), detail, fg_prob);
+        let y = self.db.forward(Tensor::cat(vec![sem, gated], 1));
+        let (y, edge) = match &self.boundary {
+            Some(or) => {
+                let (yr, e) = or.forward(y);
+                (yr, Some(e))
+            }
+            None => (y, None),
+        };
+        let aux = self.aux.forward(y.clone());
+        (y, aux, edge)
+    }
+}
+
+/// Fine S/4 (256²) decoding stage with high-frequency multi-scale dilated detail injection.
+#[derive(Module, Debug)]
+struct FinePyramidStage {
+    detail: MultiScaleDetailBlock,
+    sgg: ConvSgg,
+    db: DualBranchBlock,
+    boundary: BoundaryRef,
+    aux: Conv2d,
+}
+
+impl FinePyramidStage {
+    fn new(
+        factor: usize,
+        sem_ch: usize,
+        out_ch: usize,
+        det_ch: usize,
+        mid_ch: usize,
+        device: &Device,
+    ) -> Self {
+        Self {
+            detail: MultiScaleDetailBlock::new(HighFreqFilter::OUT_CH, factor, det_ch, device),
+            sgg: ConvSgg::new(sem_ch, det_ch, device),
+            db: DualBranchBlock::new(sem_ch + det_ch, out_ch, mid_ch, device),
+            boundary: BoundaryRef::new(out_ch, device),
+            aux: conv2d(out_ch, 1, 1, 0, device),
+        }
+    }
+
+    fn forward(
+        &self,
+        sem: Tensor<4>,
+        rgb_hf: Tensor<4>,
+        fg_prob: Tensor<4>,
+    ) -> (Tensor<4>, Tensor<4>, Tensor<4>) {
+        let detail = self.detail.forward(rgb_hf);
+        let gated = self.sgg.forward(sem.clone(), detail, fg_prob);
+        let y = self.db.forward(Tensor::cat(vec![sem, gated], 1));
+        let (y, edge) = self.boundary.forward(y);
+        let aux = self.aux.forward(y.clone());
+        (y, aux, edge)
+    }
+}
+
+/// Lean high-resolution S/2 (512²) stage bridging S/4 (256²) and S (1024²):
+/// combines upsampled semantics with lossless `pixel_unshuffle(2)` high-frequency multi-dilation
+/// (`d=1, 2, 4`) features, `ConvSgg`, residual 3x3 fusion, and `BoundaryRef` edge supervision.
+#[derive(Module, Debug)]
+struct HighResStage {
+    sem_proj: ConvNormAct,
+    detail: MultiScaleDetailBlock,
+    sgg: ConvSgg,
+    fuse1: ConvNormAct,
+    fuse2: Conv2d,
+    fuse2_ln: LayerNorm2d,
+    skip: Conv2d,
+    skip_ln: LayerNorm2d,
+    boundary: BoundaryRef,
+    aux: Conv2d,
+}
+
+impl HighResStage {
+    fn new(in_sem_ch: usize, ch: usize, device: &Device) -> Self {
+        Self {
+            sem_proj: ConvNormAct::k1(in_sem_ch, ch, device),
+            detail: MultiScaleDetailBlock::new(HighFreqFilter::OUT_CH, 2, ch, device),
+            sgg: ConvSgg::new(ch, ch, device),
+            fuse1: ConvNormAct::k3(ch * 2, ch, device),
+            fuse2: conv2d(ch, ch, 3, 1, device),
+            fuse2_ln: LayerNorm2d::new(ch, device),
+            skip: conv2d(ch * 2, ch, 1, 0, device),
+            skip_ln: LayerNorm2d::new(ch, device),
+            boundary: BoundaryRef::new(ch, device),
+            aux: conv2d(ch, 1, 1, 0, device),
+        }
+    }
+
+    fn forward(
+        &self,
+        prev_sem: Tensor<4>,
+        rgb_hf: Tensor<4>,
+        fg_prob: Tensor<4>,
+        h2: usize,
+        w2: usize,
+    ) -> (Tensor<4>, Tensor<4>, Tensor<4>) {
+        let sem = upsample(self.sem_proj.forward(prev_sem), h2, w2);
+        let detail = self.detail.forward(rgb_hf);
+        let gated = self
+            .sgg
+            .forward(sem.clone(), detail, upsample(fg_prob, h2, w2));
+        let cat = Tensor::cat(vec![sem, gated], 1);
+        let h = self
+            .fuse2_ln
+            .forward(self.fuse2.forward(self.fuse1.forward(cat.clone())));
+        let y = activation::gelu(h + self.skip_ln.forward(self.skip.forward(cat)));
+        let (y, edge) = self.boundary.forward(y);
+        let aux = self.aux.forward(y.clone());
+        (y, aux, edge)
+    }
+}
+
+/// Outputs of the 6-scale BiRef decoder.
+#[derive(Debug)]
+pub struct PyramidOutput {
+    pub alpha: Tensor<4>,
+    pub mask_feat: Tensor<4>,
+    pub aux_alphas: Vec<Tensor<4>>,
+    pub edge_logits: Vec<Tensor<4>>,
+}
+
+/// Six-scale BiRefNet-V2-style decoder: S/32 -> S/16 -> S/8 -> S/4 -> S/2 -> S.
+#[derive(Module, Debug)]
+pub struct MultiScaleBiRefDecoder {
+    /// Analytical RGB high-pass + Sobel Gx/Gy extractor shared by S/4, S/2, and S stages.
+    hf_filter: HighFreqFilter,
+    /// Four 1x1 neck projections ordered shallow -> deep (S/4, S/8, S/16, S/32).
+    necks: Vec<ConvNormAct>,
+    squeeze: AsppSqueeze,
+    /// Three coarse decoding stages (S/32, S/16, S/8).
+    stages: Vec<PyramidStage>,
+    /// High-frequency multi-dilation S/4 (256²) stage.
+    stage_s4: FinePyramidStage,
+    mask_proj: ConvNormAct,
+    /// High-frequency multi-dilation S/2 (512²) bridge stage.
+    stage_s2: HighResStage,
+    // Full-resolution stage (S x S)
+    s4_sem: ConvNormAct,
+    ir4: FullResDetailBlock,
+    sgg4: ConvSgg,
+    s4_fuse: ConvNormAct,
+    out_head: Conv2d,
+}
+
+impl MultiScaleBiRefDecoder {
+    pub fn new(d_model: usize, feat_dim: usize, device: &Device) -> Self {
+        let (c0, c1, c2, c3, c_s2) = (256, 192, 128, 64, 32);
+        let (cr, cr_s4, cr_full, mid) = (32, 48, 16, 64);
+        Self {
+            hf_filter: HighFreqFilter::new(device),
+            necks: [c3, c2, c1, c0]
+                .into_iter()
+                .map(|c| ConvNormAct::k1(d_model, c, device))
+                .collect(),
+            squeeze: AsppSqueeze::new(c0, d_model, device),
+            stages: vec![
+                PyramidStage::new(32, c0, c1, cr, mid, false, device),
+                PyramidStage::new(16, c1, c2, cr, mid, true, device),
+                PyramidStage::new(8, c2, c3, cr, mid, true, device),
+            ],
+            stage_s4: FinePyramidStage::new(4, c3, c3, cr_s4, mid, device),
+            mask_proj: ConvNormAct::k1(c3, feat_dim, device),
+            stage_s2: HighResStage::new(c3, c_s2, device),
+            s4_sem: ConvNormAct::k1(c_s2, cr_full, device),
+            ir4: FullResDetailBlock::new(HighFreqFilter::OUT_CH, cr_full, device),
+            sgg4: ConvSgg::new(cr_full, cr_full, device),
+            s4_fuse: ConvNormAct::k3(cr_full * 2, cr_full, device),
+            out_head: conv2d(cr_full, 1, 1, 0, device),
+        }
+    }
+
+    pub fn forward(
+        &self,
+        image: Tensor<4>,
+        layers: &[Tensor<3>; 4],
+        grid: usize,
+        fg_query: Tensor<2>,
+        coarse_fg_prob: Tensor<4>,
+    ) -> PyramidOutput {
+        let [b, _, h, w] = image.dims();
+        // Neck projections ordered coarse -> fine: [S/32, S/16, S/8, S/4].
+        let neck_divs = [4usize, 8, 16, 32];
+        let mut pyramid_feats: Vec<Tensor<4>> = (0..4)
+            .map(|i| {
+                let d = layers[i].dims()[2];
+                let map = layers[i]
+                    .clone()
+                    .reshape([b, grid, grid, d])
+                    .permute([0, 3, 1, 2]);
+                let div = neck_divs[i];
+                self.necks[i].forward(upsample(map, h / div, w / div))
+            })
+            .collect();
+        pyramid_feats.reverse();
+
+        let stage_divs = [32usize, 16, 8];
+        let mut aux_alphas = Vec::with_capacity(5);
+        let mut edge_logits = Vec::with_capacity(4);
+        let mut prev_y: Option<Tensor<4>> = None;
+        let mut guide = coarse_fg_prob;
+
+        for (i, stage) in self.stages.iter().enumerate() {
+            let div = stage_divs[i];
+            let (sh, sw) = (h / div, w / div);
+            let neck_f = pyramid_feats[i].clone();
+            let sem = match prev_y {
+                None => self.squeeze.forward(neck_f, fg_query.clone()),
+                Some(y) => upsample(y, sh, sw) + neck_f,
+            };
+            let (y, aux, edge) = stage.forward(sem, image.clone(), upsample(guide, sh, sw));
+            guide = activation::sigmoid(aux.clone());
+            aux_alphas.push(aux);
+            if let Some(e) = edge {
+                edge_logits.push(e);
+            }
+            prev_y = Some(y);
+        }
+
+        // Compute `[RGB, HighFreq]` (8ch) once at full resolution for S/4, S/2, and S stages.
+        let rgb_hf = self.hf_filter.forward(image);
+
+        // S/4 (256² at 1024²) with high-frequency multi-dilation branch
+        let (h4, w4) = (h / 4, w / 4);
+        let sem_s4 = upsample(prev_y.expect("3 coarse stages"), h4, w4) + pyramid_feats[3].clone();
+        let (y_s4, aux_s4, edge_s4) =
+            self.stage_s4
+                .forward(sem_s4, rgb_hf.clone(), upsample(guide, h4, w4));
+        guide = activation::sigmoid(aux_s4.clone());
+        aux_alphas.push(aux_s4);
+        edge_logits.push(edge_s4);
+
+        let mask_feat = self.mask_proj.forward(y_s4.clone());
+
+        // S/2 (512² at 1024²) high-frequency bridge stage
+        let (y_s2, aux_s2, edge_s2) =
+            self.stage_s2
+                .forward(y_s4, rgb_hf.clone(), guide, h / 2, w / 2);
+        guide = activation::sigmoid(aux_s2.clone());
+        aux_alphas.push(aux_s2);
+        edge_logits.push(edge_s2);
+
+        // Full resolution S x S (1024²)
+        let d4_sem = upsample(self.s4_sem.forward(y_s2), h, w);
+        let r4 = self.ir4.forward(rgb_hf);
+        let g4 = self.sgg4.forward(d4_sem.clone(), r4, upsample(guide, h, w));
+        let x4 = self.s4_fuse.forward(Tensor::cat(vec![d4_sem, g4], 1));
+        let alpha = self.out_head.forward(x4);
+
+        PyramidOutput {
+            alpha,
+            mask_feat,
+            aux_alphas,
+            edge_logits,
+        }
+    }
+}
+
+/// Tap 4 evenly spaced block indices (shallow -> deep): [2, 5, 8, 11] on 12-block ViT-S/B and
+/// [5, 11, 17, 23] on 24-block ViT-L.
+pub fn intermediate_indices(depth: usize) -> [usize; 4] {
+    assert!(depth >= 4, "backbone depth must be >= 4, got {depth}");
+    [depth / 4 - 1, depth / 2 - 1, (3 * depth) / 4 - 1, depth - 1]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use burn::tensor::TensorData;
+
+    #[test]
+    fn pixel_unshuffle_preserves_every_pixel_in_local_cell() {
+        let device = Device::default();
+        let vals: Vec<f32> = (0..16).map(|i| i as f32).collect();
+        let x = Tensor::<4>::from_data(TensorData::new(vals, [1, 1, 4, 4]), &device);
+        let y = pixel_unshuffle(x, 2);
+        assert_eq!(y.dims(), [1, 4, 2, 2]);
+        let flat: Vec<f32> = y.into_data().try_to_vec::<f32>().unwrap();
+        assert_eq!([flat[0], flat[4], flat[8], flat[12]], [0.0, 1.0, 4.0, 5.0]);
+    }
+
+    #[test]
+    fn intermediate_indices_match_vit_depths() {
+        assert_eq!(intermediate_indices(12), [2, 5, 8, 11]);
+        assert_eq!(intermediate_indices(24), [5, 11, 17, 23]);
+    }
+
+    #[test]
+    fn high_freq_filter_is_zero_on_flat_interior_and_peaks_on_1px_line() {
+        let device = Device::default();
+        let filter = HighFreqFilter::new(&device);
+        let flat = Tensor::<4>::full([1, 3, 8, 8], 0.5, &device);
+        let out_flat: Vec<f32> = filter
+            .forward(flat)
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+        // Interior pixel (4, 4) in high-pass & Sobel channels 3..8 must be ~0 on uniform image.
+        for ch in 3..8 {
+            let v = out_flat[(ch * 8 + 4) * 8 + 4];
+            assert!(v.abs() < 1e-5, "channel {ch} on flat image = {v}");
+        }
+
+        // 1px bright horizontal line at y=4 across a dark background.
+        let mut img = vec![0.0f32; 3 * 8 * 8];
+        for c in 0..3 {
+            for x in 0..8 {
+                img[(c * 8 + 4) * 8 + x] = 1.0;
+            }
+        }
+        let line = Tensor::<4>::from_data(TensorData::new(img, [1, 3, 8, 8]), &device);
+        let out_line: Vec<f32> = filter
+            .forward(line)
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+        // R/G/B high-pass channels (3, 4, 5) at (4, 4) should be 1.0 - 2/8 = 0.75.
+        for ch in 3..6 {
+            let v = out_line[(ch * 8 + 4) * 8 + 4];
+            assert!(
+                (v - 0.75).abs() < 1e-4,
+                "high-pass ch {ch} on 1px line = {v}"
+            );
+        }
+    }
+}

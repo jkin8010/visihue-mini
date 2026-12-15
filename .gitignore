@@ -1,0 +1,16 @@
+/target
+/runs
+/data
+/artifacts/
+/figure-studio-runs/
+__pycache__/
+*.bpk
+*.onnx
+.venv
+.probe
+.DS_Store
+
+# internal review artifacts and agent worktrees are never part of the public tree
+.qwen/
+.agents/
+.figure-studio-runs/

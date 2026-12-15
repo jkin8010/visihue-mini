@@ -1,0 +1,36 @@
+[package]
+name = "visihue-mini"
+version = "0.1.0"
+edition = "2024"
+default-run = "visihue-mini"
+description = "Looped DINOv3 matting (loopxDINOMatte) in Rust on Burn"
+license = "Apache-2.0"
+
+[dependencies]
+burn = { version = "0.22.1", features = ["flex", "store", "safetensors"] }
+burn_dinov3 = { git = "https://github.com/kingwingfly/burn_dinov3", features = ["safetensors", "store"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ratatui = "0.29"
+crossterm = "0.28"
+burn-onnx = { version = "0.22", optional = true, default-features = false, features = ["export"] }
+
+[features]
+default = []
+# ONNX export (Burn capture -> ONNX protobuf). Adds burn-onnx and the capture/ir/extension
+# features Burn needs to record a forward pass.
+onnx = ["dep:burn-onnx", "burn/capture", "burn/ir", "burn/extension"]
+pytorch = ["burn/pytorch", "burn_dinov3/pytorch"]
+metal = ["burn/metal"]
+cuda = ["burn/cuda"]
+
+# The upstream exporter (0.22.0) does not lower Transpose/Softmax/GELU/LayerNorm/Clip/
+# ReduceMean yet; vendor/burn-onnx adds them. Drop the patch once upstream covers ViTs.
+[patch.crates-io]
+burn-onnx = { path = "vendor/burn-onnx" }
+
+[profile.release]
+opt-level = 3
+codegen-units = 1

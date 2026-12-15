@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Question or usage help
+    url: https://github.com/OWNER/visihue-mini/discussions
+    about: Ask usage questions in discussions; issues are for defects and proposals.

@@ -1,0 +1,15 @@
+# Gradio 6.29.1 is the version ModelScope Studios ship and what Hugging Face Spaces
+# serves for sdk_version 6.29.1. Do not pin the old 5.12.0: it resolves against a
+# newer pydantic that emits `additionalProperties: true`, and gradio-client 1.5.4
+# then raises TypeError while building the API info. GET /gradio_api/info returns
+# 500 and the browser reports "Could not get API info".
+gradio==6.29.1
+# Kept explicit: ModelScope's SDK and some Gradio CLI paths import requests directly.
+requests>=2.31.0
+huggingface_hub>=0.25.0,<3
+# ModelScope Studios cannot reach huggingface.co; the SDK is required for the hub that is
+# reachable there. Public models need no token.
+modelscope>=1.20.0
+numpy>=1.26.0
+onnxruntime>=1.19.0
+Pillow>=10.0.0

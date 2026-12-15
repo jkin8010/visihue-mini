@@ -1,0 +1,5 @@
+# Scripts that run the exported graph: scripts/check_onnx.py, scripts/infer_onnx.py
+numpy
+onnxruntime
+onnx
+pillow
