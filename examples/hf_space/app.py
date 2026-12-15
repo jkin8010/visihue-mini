@@ -21,6 +21,17 @@ import re
 import time
 from pathlib import Path
 
+# Hugging Face Spaces on ZeroGPU hardware (`zero-a10g`) only attaches the GPU during a
+# `@spaces.GPU` call, and refuses to start when no Gradio event handler carries that
+# decorator (`No @spaces.GPU function detected during startup`). The `spaces` package is
+# provided by the ZeroGPU runtime, and its decorator is a no-op outside ZeroGPU mode.
+# Import it before onnxruntime so its CUDA shim is installed first; keep a no-op fallback
+# for ModelScope, CPU Spaces and local runs where the package is absent.
+try:
+    import spaces as _spaces
+except ImportError:  # optional runtime-only dependency
+    _spaces = None
+
 import numpy as np
 import onnxruntime as ort
 from PIL import Image, ImageOps
@@ -728,6 +739,14 @@ def compose_cutout(
     return Image.fromarray(comp, mode="RGB"), Image.fromarray(rgba, mode="RGBA")
 
 
+def _gpu_decorator(fn):
+    """Register a Gradio handler with ZeroGPU when the HF Spaces runtime provides it."""
+    if _spaces is None:
+        return fn
+    return _spaces.GPU(fn)
+
+
+@_gpu_decorator
 def run_demo(
     image: Image.Image | None,
     variant_label: str,

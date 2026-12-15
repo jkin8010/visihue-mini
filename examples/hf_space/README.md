@@ -77,3 +77,11 @@ stays `float32` until the PNGs are written, so 4K soft gradients do not band in 
 1. Create a new **Gradio** Space on Hugging Face.
 2. Copy `app.py`, `requirements.txt`, and this `README.md` to the root of the Space repository.
 3. Set `VISIHUE_REPO_ID` in Space Variables if your model repo differs from `jkin8010/visihue-mini` (or place `model_fp16.onnx` / `model_int8_w8a32.onnx` directly in the Space directory and set `VISIHUE_MODEL_DIR=.`).
+
+If the Space hardware is **ZeroGPU** (`zero-a10g`, the HF Spaces default for many new
+Spaces), the runtime refuses to start unless at least one Gradio event handler is decorated
+with `@spaces.GPU` (`No @spaces.GPU function detected during startup`). `app.py` applies that
+decorator to `run_demo` whenever the `spaces` package is available, and falls back to a
+no-op on ModelScope, CPU Spaces and local runs. The demo runs on ONNX Runtime, so a **CPU**
+Space is also a valid choice and avoids consuming ZeroGPU quota; to actually use the GPU,
+install `onnxruntime-gpu` instead of `onnxruntime` and keep the ZeroGPU hardware.

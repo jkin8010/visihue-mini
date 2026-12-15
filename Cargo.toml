@@ -1,6 +1,6 @@
 [package]
 name = "visihue-mini"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 default-run = "visihue-mini"
 description = "Looped DINOv3 matting (loopxDINOMatte) in Rust on Burn"

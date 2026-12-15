@@ -56,6 +56,7 @@ the release pull request and keep the same gate names.
 | version | date | commit | level | gates | report |
 | --- | --- | --- | --- | --- | --- |
 | 0.1.0 | 2026-12-15 | `1909eb3` | full | G0-G5 pass, G6 skipped (gate env not set), onnx parity rel ≤ 2.953e-06, 22 unit + 5 smoke tests (onnx: 23 + 5) | `acceptance-0.1.0-20261215T101242.md`, attached to the release |
+| 0.1.1 | 2026-12-15 | `55e9e4c` | full | G0-G5 pass, G6 skipped (gate env not set), onnx parity rel ≤ 2.056e-06, 22 unit + 5 smoke tests (onnx: 23 + 5) | `acceptance-0.1.1-20261215T103210.md`, attached to the release |
 
 Fill one row per released version, with the report file name.
 
