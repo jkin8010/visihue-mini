@@ -157,9 +157,9 @@ Images and masks pair by file stem. `--limit N` caps the number of pairs. **One 
 | Subcommand | Flags |
 | --- | --- |
 | `bank` | `--data --out --backbone --size --num-classes --weights --limit` |
-| `train` | `--data --out --epochs --batch --lr --backbone --size --num-classes --mask-grid --loops --val-frac --val-every --bank --weights --init --limit --binary-mask --mask-targets --alpha-targets --distill-weight --band-weight --teacher-reliability --alpha-iou-weight --alpha-ssim-weight --ssim-radius --loss-guard --no-backbone-norm --backbone-lr-scale --edge-weight --augment --spatial-prior --half-head-bias --unfreeze-blocks --warmup-steps --lr-min-factor --boundary-band --boundary-gain --source-cap --aux-sources --tui` |
+| `train` | `--data --out --epochs --batch --lr --backbone --size --num-classes --mask-grid --loops --val-frac --val-every --bank --weights --init --limit --binary-mask --mask-targets --alpha-targets --distill-weight --band-weight --teacher-reliability --alpha-iou-weight --alpha-ssim-weight --ssim-radius --loss-guard --no-backbone-norm --backbone-lr-scale --edge-weight --bg-clean-weight --augment --poster-aug --copypaste-prob --spatial-prior --half-head-bias --clean-gate --global-context --slots-per-class --unfreeze-blocks --warmup-steps --lr-min-factor --boundary-band --boundary-gain --source-cap --aux-sources --tui` |
 | `eval` | `--ckpt --data --val-frac --bank --binary-mask --alpha-targets` |
-| `export` | `--ckpt --out --backbone --size --num-classes --loops --spatial-prior --half-head-bias --check` |
+| `export` | `--ckpt --out --backbone --size --num-classes --loops --spatial-prior --half-head-bias --clean-gate --global-context --slots-per-class --check` |
 | `infer` | `--ckpt --image --out --loops --adaptive --bank` |
 | `convert` | `--weights --out --backbone --size --num-classes` (`--features pytorch`) |
 
@@ -221,6 +221,9 @@ Written by `train` / `convert` and consumed by `eval`, `infer`, and `export --ck
 | `unfreeze_blocks` | `0` | Trailing backbone blocks kept trainable (`4` in `v0.1.0`) |
 | `spatial_prior` | `false` | Attach bottom-up CNN `SpatialPriorEncoder` (`S→S/8`) with zero-init residual injection |
 | `half_head_bias` | `false` | Apply `mask_bias` only to the first half of cross-attention heads (keeps half global) |
+| `clean_gate` | `false` | Semantic-dominant `ConvSgg` gating (no `+1.0` open bias) and bidirectional `BoundaryRef` (`2 * sigmoid`) |
+| `global_context` | `false` | Add `d=6` and Global Average Pooling context branches to `S/32` `AsppSqueeze` |
+| `slots_per_class` | `0` | Decoupled latent query slots per class in `LoopedDecoder` (`0`/`1` = legacy single query) |
 | `backbone_norm` | `true` | In-graph LVD-1689M mean/std normalisation before DINOv3 |
 
 ---

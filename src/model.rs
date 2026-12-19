@@ -10,7 +10,7 @@ use burn_dinov3::{DinoVisionTransformer, LVD1689M_MEAN, LVD1689M_STD, LayerSelec
 use crate::adaptive::Signals;
 use crate::config::MiniConfig;
 use crate::decoder::LoopedDecoder;
-use crate::head::{Heads, mask_bias, pad_bias, upsample};
+use crate::head::{Heads, mask_bias_slotted, pad_bias, upsample};
 use crate::memory::ProtoBank;
 use crate::pyramid::{MultiScaleBiRefDecoder, intermediate_indices};
 
@@ -104,17 +104,18 @@ impl VisiHueMini {
             backbone,
             decoder: LoopedDecoder::new(cfg.d_model, cfg.ffn_dim, cfg.max_loops, device),
             heads: Heads::new(cfg.d_model, cfg.feat_dim, cfg.num_classes, device),
-            pyramid: MultiScaleBiRefDecoder::with_spatial_prior(
+            pyramid: MultiScaleBiRefDecoder::with_options(
                 cfg.d_model,
                 cfg.feat_dim,
                 cfg.spatial_prior,
+                cfg.global_context,
                 device,
             ),
             query_bank: Initializer::Normal {
                 mean: 0.0,
                 std: 0.02,
             }
-            .init([1, cfg.num_classes, cfg.d_model], device),
+            .init([1, cfg.total_queries(), cfg.d_model], device),
         })
     }
 
@@ -167,11 +168,12 @@ impl VisiHueMini {
         let extra_kv = k.dims()[1].saturating_sub(grid * grid);
 
         let loops = opts.loops.clamp(1, cfg.max_loops);
+        let slots = cfg.effective_slots_per_class();
         let mut q = self
             .query_bank
             .val()
             .clone()
-            .expand([b, cfg.num_classes, cfg.d_model]);
+            .expand([b, cfg.total_queries(), cfg.d_model]);
         let mut bias: Option<Tensor<4>> = None;
         let mut prev: Option<Tensor<4>> = None;
         let mut step_masks: Vec<Tensor<4>> = Vec::with_capacity(loops);
@@ -193,16 +195,19 @@ impl VisiHueMini {
                 cfg.half_head_bias,
             );
             let qn = self.decoder.final_norm.forward(q.clone());
-            let coarse_mask = self
-                .heads
-                .mask_logits(qn.clone(), mask_spatial.clone(), [h, w]);
-            let step_class = self.heads.class_logits(qn.clone());
+            let coarse_mask =
+                self.heads
+                    .mask_logits_slotted(qn.clone(), mask_spatial.clone(), [h, w], slots);
+            let step_class = self.heads.class_logits_slotted(qn.clone(), slots);
             let mut masks = coarse_mask.clone();
 
             // Run the 5-scale pyramid once on the final step (or whenever adaptive halting can stop).
             if step + 1 == loops || opts.adaptive {
                 let fg_query = if cfg.num_classes > 1 {
-                    qn.clone().narrow(1, 1, 1).reshape([b, cfg.d_model])
+                    qn.clone()
+                        .narrow(1, slots, slots)
+                        .mean_dim(1)
+                        .reshape([b, cfg.d_model])
                 } else {
                     qn.clone().mean_dim(1).reshape([b, cfg.d_model])
                 };
@@ -218,8 +223,11 @@ impl VisiHueMini {
                     grid,
                     fg_query,
                     upsample(fg_prob, h / 16, w / 16),
+                    cfg.clean_gate,
                 );
-                masks = self.heads.mask_logits(qn, pyr.mask_feat, [h, w]);
+                masks = self
+                    .heads
+                    .mask_logits_slotted(qn, pyr.mask_feat, [h, w], slots);
                 alpha = Some(pyr.alpha);
                 aux_alphas = pyr.aux_alphas;
                 edge_logits = pyr.edge_logits;
@@ -246,11 +254,12 @@ impl VisiHueMini {
             }
             if step + 1 < loops {
                 bias = Some(pad_bias(
-                    mask_bias(
+                    mask_bias_slotted(
                         step_masks.last().expect("just pushed").clone(),
                         grid,
                         cfg.bias_tau,
                         cfg.bias_floor,
+                        slots,
                     ),
                     extra_kv,
                 ));

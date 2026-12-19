@@ -34,12 +34,8 @@ pub fn cross_entropy(
         Some(w) => w.mul(mask.unsqueeze_dim::<4>(1)),
         None => mask.unsqueeze_dim::<4>(1),
     };
-    let num = nll
-        .mul(eff.clone())
-        .neg()
-        .sum_dims(&[0, 1, 2, 3])
-        .reshape([1]);
-    let den = eff.sum_dims(&[0, 1, 2, 3]).reshape([1]).clamp_min(1.0);
+    let num = nll.mul(eff.clone()).neg().mean();
+    let den = eff.mean().clamp_min(1e-6);
     num / den
 }
 
@@ -372,21 +368,25 @@ pub fn boundary_edge_loss(
     acc.expect("non-empty").div_scalar(n)
 }
 
-/// Multi-scale deep supervision (BCE + optional IoU) across intermediate stages `s0..s3`.
+/// Multi-scale deep supervision (BCE + optional IoU) across intermediate stages `s0..s4`.
+///
+/// Downsamples the ground-truth `target` to each auxiliary head's native `[ah, aw]` grid instead
+/// of upsampling coarse `32x32` logits 32x to `1024x1024`, giving honest fractional area targets
+/// on boundary cells and avoiding late-epoch coarse BCE blow-up.
 pub fn multiscale_alpha_loss(
     aux_alphas: &[Tensor<4>],
     target: &Tensor<4>,
     iou_weight: f32,
 ) -> Tensor<1> {
     assert!(!aux_alphas.is_empty(), "aux_alphas must not be empty");
-    let [_, _, h, w] = target.dims();
     let n = aux_alphas.len() as f32;
     let mut acc: Option<Tensor<1>> = None;
     for a_logit in aux_alphas {
-        let a_up = crate::head::upsample(a_logit.clone(), h, w);
-        let mut term = bce_with_logits(a_up.clone(), target.clone()).mean();
+        let [_, _, ah, aw] = a_logit.dims();
+        let t_scale = crate::head::upsample(target.clone().detach(), ah, aw).detach();
+        let mut term = bce_with_logits(a_logit.clone(), t_scale.clone()).mean();
         if iou_weight > 0.0 {
-            term = term + iou_loss(activation::sigmoid(a_up), target.clone()) * iou_weight;
+            term = term + iou_loss(activation::sigmoid(a_logit.clone()), t_scale) * iou_weight;
         }
         acc = Some(match acc {
             Some(prev) => prev + term,
@@ -394,6 +394,18 @@ pub fn multiscale_alpha_loss(
         });
     }
     acc.expect("non-empty").div_scalar(n)
+}
+
+/// Pure-background ghost-suppression loss: penalizes non-zero alpha predictions (`softplus(z)`)
+/// strictly on pure background pixels (`target < 0.02`), driving semi-transparent poster/overlay
+/// ghost outlines cleanly to `0.000` without penalizing foreground or genuine soft transitions.
+pub fn bg_clean_loss(logits: Tensor<4>, target: Tensor<4>) -> Tensor<1> {
+    let bg_mask = target.detach().lower_elem(0.02).float();
+    let zero_target = logits.clone().zeros_like();
+    let fp_bce = bce_with_logits(logits, zero_target);
+    let num = (fp_bce * bg_mask.clone()).mean();
+    let den = bg_mask.mean().clamp_min(1e-6);
+    num / den
 }
 
 #[cfg(test)]
@@ -535,5 +547,45 @@ mod tests {
         let lo = Tensor::<4>::full([1, 1, 8, 8], -80.0, &device);
         let loss = boundary_edge_loss(&[hi, lo], &alpha, &edges).into_scalar::<f32>();
         assert!(loss.is_finite() && loss >= 0.0, "got {loss}");
+    }
+
+    #[test]
+    fn bg_clean_loss_penalizes_background_ghosts_only() {
+        let device = Device::default();
+        let side = 8;
+        let mut t = vec![0.0f32; side * side];
+        let mut z_clean = vec![-10.0f32; side * side];
+        let mut z_ghost = vec![-10.0f32; side * side];
+        for y in 2..6 {
+            for x in 2..6 {
+                t[y * side + x] = 1.0;
+                // Foreground error must not affect bg_clean_loss.
+                z_clean[y * side + x] = -5.0;
+                z_ghost[y * side + x] = -5.0;
+            }
+        }
+        // Inject a semi-transparent background ghost in the top-left corner.
+        z_ghost[0] = 0.0;
+        z_ghost[1] = 1.0;
+
+        let target = Tensor::<4>::from_data(TensorData::new(t, [1, 1, side, side]), &device);
+        let l_clean = bg_clean_loss(
+            Tensor::<4>::from_data(TensorData::new(z_clean, [1, 1, side, side]), &device),
+            target.clone(),
+        )
+        .into_scalar::<f32>();
+        let l_ghost = bg_clean_loss(
+            Tensor::<4>::from_data(TensorData::new(z_ghost, [1, 1, side, side]), &device),
+            target,
+        )
+        .into_scalar::<f32>();
+        assert!(
+            l_clean < 1e-3,
+            "clean background must have tiny loss: {l_clean}"
+        );
+        assert!(
+            l_ghost > l_clean + 0.02,
+            "background ghost must increase loss: {l_ghost} vs {l_clean}"
+        );
     }
 }

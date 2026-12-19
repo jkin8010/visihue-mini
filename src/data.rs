@@ -23,6 +23,14 @@ pub struct PairDataset {
     binary_mask: bool,
     /// Apply deterministic training-time spatial/color augmentations when enabled.
     augment: bool,
+    /// Stamp synthetic poster overlays (colored banners, corner badges, high-contrast text bars)
+    /// into low-overlap margins with target `mask=0, alpha=0` during training augmentation.
+    poster_aug: bool,
+    /// Probability of pasting a resized secondary foreground subject from `donor_pool` onto the
+    /// sample with union foreground GT (teaches clean multi-object preservation).
+    copypaste_prob: f32,
+    /// Training-split indices eligible as copy-paste donors (prevents validation leakage).
+    donor_pool: Vec<usize>,
 }
 
 /// One decoded pair: image CHW plane, mask class ids, alpha plane, stem.
@@ -79,12 +87,28 @@ impl PairDataset {
             alpha_targets: None,
             binary_mask: false,
             augment: false,
+            poster_aug: false,
+            copypaste_prob: 0.0,
+            donor_pool: Vec::new(),
         })
     }
 
     /// Enable deterministic training-time augmentation (flip, random crop, mild color jitter).
     pub fn with_augment(mut self, augment: bool) -> Self {
         self.augment = augment;
+        self
+    }
+
+    /// Enable synthetic poster-overlay negative augmentation (banners, corner badges, text bars).
+    pub fn with_poster_aug(mut self, poster_aug: bool) -> Self {
+        self.poster_aug = poster_aug;
+        self
+    }
+
+    /// Enable multi-subject copy-paste augmentation sampled strictly from `donor_pool`.
+    pub fn with_copypaste(mut self, prob: f32, donor_pool: Vec<usize>) -> Self {
+        self.copypaste_prob = prob.clamp(0.0, 1.0);
+        self.donor_pool = donor_pool;
         self
     }
 
@@ -276,23 +300,57 @@ impl PairDataset {
                 let img_slice = &mut images[sample * 3 * s * s..(sample + 1) * 3 * s * s];
                 let mask_slice = &mut masks[sample * s * s..(sample + 1) * s * s];
                 let alpha_slice = &mut alphas[sample * s * s..(sample + 1) * s * s];
-                let mt_slice = mask_target_vec
+                let mut mt_slice = mask_target_vec
                     .as_mut()
                     .map(|v| &mut v[sample * s * s..(sample + 1) * s * s]);
-                let at_slice = alpha_target_vec
+                let mut at_slice = alpha_target_vec
                     .as_mut()
                     .map(|v| &mut v[sample * s * s..(sample + 1) * s * s]);
                 augment_sample(
                     img_slice,
                     mask_slice,
                     alpha_slice,
-                    mt_slice,
-                    at_slice,
+                    mt_slice.as_deref_mut(),
+                    at_slice.as_deref_mut(),
                     &mut scratch_f32,
                     &mut scratch_i64,
                     s,
                     sample_seed,
                 );
+                if self.copypaste_prob > 0.0 && !self.donor_pool.is_empty() {
+                    let mut cp_seed = sample_seed ^ 0x9E37_79B9_7F4A_7C15;
+                    if lcg_next(&mut cp_seed) < self.copypaste_prob {
+                        let pick = (lcg_next(&mut cp_seed) * self.donor_pool.len() as f32).floor()
+                            as usize;
+                        let donor_idx = self.donor_pool[pick.min(self.donor_pool.len() - 1)];
+                        if donor_idx != indices[sample]
+                            && let Ok((d_img, _, d_alpha, _)) = self.decode_one(donor_idx, s)
+                        {
+                            paste_secondary_subject(
+                                img_slice,
+                                mask_slice,
+                                alpha_slice,
+                                mt_slice.as_deref_mut(),
+                                at_slice.as_deref_mut(),
+                                &d_img,
+                                &d_alpha,
+                                s,
+                                cp_seed,
+                            );
+                        }
+                    }
+                }
+                if self.poster_aug {
+                    apply_poster_overlays(
+                        img_slice,
+                        mask_slice,
+                        alpha_slice,
+                        mt_slice,
+                        at_slice,
+                        s,
+                        sample_seed ^ 0xBF58_476D_1CE4_E5B9,
+                    );
+                }
             }
         }
 
@@ -600,6 +658,263 @@ fn augment_sample(
     }
 }
 
+/// Alpha-composite a resized foreground cutout from a donor training sample into a corner/side
+/// region with Porter-Duff union targets (`mask = 1`, `alpha = over`) so the model learns to
+/// keep secondary foreground subjects cleanly at 1.0 rather than collapsing them into ghosts.
+#[allow(clippy::too_many_arguments)]
+fn paste_secondary_subject(
+    image: &mut [f32],
+    mask: &mut [i64],
+    alpha: &mut [f32],
+    mut mask_target: Option<&mut [f32]>,
+    mut alpha_target: Option<&mut [f32]>,
+    donor_img: &[f32],
+    donor_alpha: &[f32],
+    s: usize,
+    mut seed: u64,
+) {
+    let area = s * s;
+    let (mut y_min, mut y_max, mut x_min, mut x_max) = (s, 0usize, s, 0usize);
+    for y in 0..s {
+        for x in 0..s {
+            if donor_alpha[y * s + x] > 0.15 {
+                y_min = y_min.min(y);
+                y_max = y_max.max(y);
+                x_min = x_min.min(x);
+                x_max = x_max.max(x);
+            }
+        }
+    }
+    if y_min >= y_max || x_min >= x_max {
+        return;
+    }
+    let bh = y_max - y_min + 1;
+    let bw = x_max - x_min + 1;
+    if bh < 8 || bw < 8 {
+        return;
+    }
+
+    // Target box height/width is 25%..52% of `s`, preserving donor bbox aspect ratio.
+    let frac = 0.25 + 0.27 * lcg_next(&mut seed);
+    let max_dim = (s as f32 * frac).round().max(8.0);
+    let scale = max_dim / (bh.max(bw) as f32);
+    let dst_h = ((bh as f32 * scale).round() as usize).clamp(8, s);
+    let dst_w = ((bw as f32 * scale).round() as usize).clamp(8, s);
+
+    // Prefer corners/edges (e.g. inset spokesperson or secondary product) by sampling one of
+    // 4 quadrant anchor regions with small random jitter.
+    let quad = (lcg_next(&mut seed) * 4.0).floor() as usize % 4;
+    let max_y = s.saturating_sub(dst_h);
+    let max_x = s.saturating_sub(dst_w);
+    let jitter_y = (lcg_next(&mut seed) * (s as f32 * 0.10)).round() as usize;
+    let jitter_x = (lcg_next(&mut seed) * (s as f32 * 0.10)).round() as usize;
+    let oy = match quad {
+        0 | 1 => max_y.saturating_sub(jitter_y), // bottom-left / bottom-right (most common!)
+        _ => jitter_y.min(max_y),                // top-left / top-right
+    };
+    let ox = match quad {
+        0 | 2 => max_x.saturating_sub(jitter_x),
+        _ => jitter_x.min(max_x),
+    };
+    let flip_donor = lcg_next(&mut seed) < 0.5;
+
+    for dy in 0..dst_h {
+        let sy = y_min + ((dy as f32 + 0.5) * (bh as f32 / dst_h as f32)).floor() as usize;
+        let sy = sy.min(y_max);
+        let ty = oy + dy;
+        for dx in 0..dst_w {
+            let rx = if flip_donor { dst_w - 1 - dx } else { dx };
+            let sx = x_min + ((rx as f32 + 0.5) * (bw as f32 / dst_w as f32)).floor() as usize;
+            let sx = sx.min(x_max);
+            let tx = ox + dx;
+            let da = donor_alpha[sy * s + sx].clamp(0.0, 1.0);
+            if da <= 0.01 {
+                continue;
+            }
+            let dst_idx = ty * s + tx;
+            let src_idx = sy * s + sx;
+            for c in 0..3 {
+                let bg_v = image[c * area + dst_idx];
+                let fg_v = donor_img[c * area + src_idx];
+                image[c * area + dst_idx] = (fg_v * da + bg_v * (1.0 - da)).clamp(0.0, 1.0);
+            }
+            let old_a = alpha[dst_idx];
+            alpha[dst_idx] = (1.0 - (1.0 - old_a) * (1.0 - da)).clamp(0.0, 1.0);
+            if da >= 0.5 {
+                mask[dst_idx] = 1;
+            }
+            if let Some(ref mut mt) = mask_target {
+                let old_t = mt[dst_idx];
+                mt[dst_idx] = (1.0 - (1.0 - old_t) * (1.0 - da)).clamp(0.0, 1.0);
+            }
+            if let Some(ref mut at) = alpha_target {
+                let old_t = at[dst_idx];
+                at[dst_idx] = (1.0 - (1.0 - old_t) * (1.0 - da)).clamp(0.0, 1.0);
+            }
+        }
+    }
+}
+
+/// Stamp synthetic high-contrast graphic overlays (colored top/bottom banners, corner logo boxes,
+/// and text-like bar patterns) into low-overlap margin regions with `mask = 0, alpha = 0` so the
+/// model learns to cleanly suppress promotional poster graphics to `0.000`.
+#[allow(clippy::too_many_arguments)]
+fn apply_poster_overlays(
+    image: &mut [f32],
+    mask: &mut [i64],
+    alpha: &mut [f32],
+    mut mask_target: Option<&mut [f32]>,
+    mut alpha_target: Option<&mut [f32]>,
+    s: usize,
+    mut seed: u64,
+) {
+    if s < 32 || lcg_next(&mut seed) >= 0.35 {
+        return;
+    }
+    let area = s * s;
+    let total_fg = alpha.iter().filter(|&&a| a > 0.2).count().max(1) as f32;
+    let palette: [[f32; 3]; 6] = [
+        [0.85, 0.12, 0.12], // promo red
+        [0.92, 0.45, 0.08], // promo orange
+        [0.10, 0.25, 0.72], // badge blue
+        [0.42, 0.12, 0.65], // badge purple
+        [0.08, 0.08, 0.10], // bold black
+        [0.96, 0.96, 0.96], // solid white
+    ];
+
+    let mut stamp_rect = |y0: usize,
+                          y1: usize,
+                          x0: usize,
+                          x1: usize,
+                          rgb: [f32; 3],
+                          max_fg_frac: f32,
+                          fg_only_bg: bool|
+     -> bool {
+        let (y0, y1) = (y0.min(s), y1.min(s));
+        let (x0, x1) = (x0.min(s), x1.min(s));
+        if y0 >= y1 || x0 >= x1 {
+            return false;
+        }
+        if !fg_only_bg {
+            let mut overlap = 0usize;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    if alpha[y * s + x] > 0.2 {
+                        overlap += 1;
+                    }
+                }
+            }
+            if (overlap as f32 / total_fg) > max_fg_frac {
+                return false;
+            }
+        }
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let idx = y * s + x;
+                if fg_only_bg && alpha[idx] > 0.05 {
+                    continue;
+                }
+                for (c, &val) in rgb.iter().enumerate() {
+                    image[c * area + idx] = val;
+                }
+                mask[idx] = 0;
+                alpha[idx] = 0.0;
+                if let Some(ref mut mt) = mask_target {
+                    mt[idx] = 0.0;
+                }
+                if let Some(ref mut at) = alpha_target {
+                    at[idx] = 0.0;
+                }
+            }
+        }
+        true
+    };
+
+    // 1. Top or bottom promotional banner strip (p = 0.65)
+    if lcg_next(&mut seed) < 0.65 {
+        let bh = ((0.08 + 0.10 * lcg_next(&mut seed)) * s as f32).round() as usize;
+        let bottom = lcg_next(&mut seed) < 0.55;
+        let (y0, y1) = if bottom {
+            (s.saturating_sub(bh), s)
+        } else {
+            (0, bh)
+        };
+        let col = palette[(lcg_next(&mut seed) * palette.len() as f32) as usize % palette.len()];
+        let fg_only_bg = lcg_next(&mut seed) < 0.5;
+        if stamp_rect(y0, y1, 0, s, col, 0.12, fg_only_bg) {
+            // Add high-contrast simulated text blocks inside the banner.
+            let txt_col = if col[0] + col[1] + col[2] > 1.5 {
+                [0.06, 0.06, 0.08]
+            } else {
+                [0.97, 0.97, 0.97]
+            };
+            let blocks = 3 + ((lcg_next(&mut seed) * 5.0) as usize);
+            let row_h = (bh / 3).max(4);
+            let ty0 = y0 + (bh.saturating_sub(row_h)) / 2;
+            let step = (s / blocks.max(1)).max(8);
+            for k in 0..blocks {
+                let bx0 = k * step + step / 6;
+                let bx1 = (bx0 + step * 2 / 3).min(s);
+                stamp_rect(ty0, ty0 + row_h, bx0, bx1, txt_col, 1.0, fg_only_bg);
+            }
+        }
+    }
+
+    // 2. Corner logo / pill badge (p = 0.75)
+    if lcg_next(&mut seed) < 0.75 {
+        let bw = ((0.10 + 0.14 * lcg_next(&mut seed)) * s as f32).round() as usize;
+        let bh = ((0.07 + 0.10 * lcg_next(&mut seed)) * s as f32).round() as usize;
+        let pad = (s / 32).max(2);
+        let right = lcg_next(&mut seed) < 0.5;
+        let x0 = if right {
+            s.saturating_sub(bw + pad)
+        } else {
+            pad
+        };
+        let y0 = pad;
+        let col = palette[(lcg_next(&mut seed) * palette.len() as f32) as usize % palette.len()];
+        if stamp_rect(y0, y0 + bh, x0, x0 + bw, col, 0.08, true) {
+            let inner = if col[0] + col[1] + col[2] > 1.5 {
+                [0.05, 0.05, 0.05]
+            } else {
+                [0.98, 0.98, 0.98]
+            };
+            let m = (bh / 4).max(2);
+            stamp_rect(
+                y0 + m,
+                y0 + bh.saturating_sub(m),
+                x0 + m,
+                x0 + bw.saturating_sub(m),
+                inner,
+                1.0,
+                true,
+            );
+        }
+    }
+
+    // 3. Simulated bold text line in top background margin (p = 0.65)
+    if lcg_next(&mut seed) < 0.65 {
+        let margin_h = (s / 5).max(8);
+        let glyph_h = (margin_h / 3).max(4);
+        let ty0 = ((lcg_next(&mut seed) * (margin_h.saturating_sub(glyph_h) as f32)) as usize)
+            .min(s.saturating_sub(glyph_h));
+        let col = if lcg_next(&mut seed) < 0.7 {
+            [0.05, 0.05, 0.06]
+        } else {
+            [0.85, 0.10, 0.10]
+        };
+        let count = 4 + ((lcg_next(&mut seed) * 6.0) as usize);
+        let start_x = ((0.05 + 0.35 * lcg_next(&mut seed)) * s as f32) as usize;
+        let span = ((0.40 + 0.45 * lcg_next(&mut seed)) * s as f32) as usize;
+        let step = (span / count.max(1)).max(4);
+        for k in 0..count {
+            let gx0 = start_x + k * step;
+            let gx1 = (gx0 + (step * 3 / 4).max(2)).min(s);
+            stamp_rect(ty0, ty0 + glyph_h, gx0, gx1, col, 1.0, true);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -618,6 +933,9 @@ mod tests {
             alpha_targets: None,
             binary_mask: true,
             augment: false,
+            poster_aug: false,
+            copypaste_prob: 0.0,
+            donor_pool: Vec::new(),
         }
     }
 
@@ -663,6 +981,9 @@ mod source_tests {
             alpha_targets: None,
             binary_mask: true,
             augment: false,
+            poster_aug: false,
+            copypaste_prob: 0.0,
+            donor_pool: Vec::new(),
         }
     }
 
@@ -784,5 +1105,85 @@ mod augment_tests {
         assert_eq!(a_i, b_i);
         assert_eq!(a_m, b_m);
         assert_eq!(a_a, b_a);
+    }
+
+    #[test]
+    fn poster_overlays_and_copypaste_keep_targets_consistent() {
+        let s = 64;
+        let area = s * s;
+        let mut img = vec![0.9f32; 3 * area];
+        let mut mask = vec![0i64; area];
+        let mut alpha = vec![0.0f32; area];
+        let mut mt = vec![0.0f32; area];
+        let mut at = vec![0.0f32; area];
+        // Centered primary subject box
+        for y in 20..44 {
+            for x in 20..44 {
+                mask[y * s + x] = 1;
+                alpha[y * s + x] = 1.0;
+                mt[y * s + x] = 1.0;
+                at[y * s + x] = 1.0;
+            }
+        }
+        let fg_before: usize = mask.iter().filter(|&&v| v == 1).count();
+
+        // Donor foreground block
+        let donor_img = vec![0.2f32; 3 * area];
+        let mut donor_alpha = vec![0.0f32; area];
+        for y in 10..30 {
+            for x in 10..30 {
+                donor_alpha[y * s + x] = 1.0;
+            }
+        }
+        paste_secondary_subject(
+            &mut img,
+            &mut mask,
+            &mut alpha,
+            Some(&mut mt),
+            Some(&mut at),
+            &donor_img,
+            &donor_alpha,
+            s,
+            12345,
+        );
+        let fg_after_cp: usize = mask.iter().filter(|&&v| v == 1).count();
+        assert!(
+            fg_after_cp > fg_before,
+            "copy-paste must expand foreground union: {fg_after_cp} vs {fg_before}"
+        );
+        for idx in 0..area {
+            assert!(
+                (alpha[idx] - at[idx]).abs() < 1e-5,
+                "teacher alpha target must stay synchronized with pasted foreground"
+            );
+        }
+
+        // Apply poster overlays across multiple seeds and verify stamped overlays never turn FG=1.
+        for seed in 1u64..20 {
+            let mut img2 = img.clone();
+            let mut mask2 = mask.clone();
+            let mut alpha2 = alpha.clone();
+            let mut mt2 = mt.clone();
+            let mut at2 = at.clone();
+            apply_poster_overlays(
+                &mut img2,
+                &mut mask2,
+                &mut alpha2,
+                Some(&mut mt2),
+                Some(&mut at2),
+                s,
+                seed * 997,
+            );
+            let fg_after_overlay: usize = mask2.iter().filter(|&&v| v == 1).count();
+            assert!(
+                fg_after_overlay <= fg_after_cp,
+                "poster overlays are strictly negative (background) and must never add FG"
+            );
+            for idx in 0..area {
+                if mask2[idx] == 0 {
+                    assert!(alpha2[idx] < 0.5 && at2[idx] < 0.5);
+                }
+            }
+        }
     }
 }

@@ -60,9 +60,17 @@ injection into `S/8..S`, ~0.33M params, +1.33 MB ONNX) and `--half-head-bias` (a
 only to the first half of cross-attention heads so the second half retains global vision across
 loops). Trained end-to-end (`512²` 6 epochs → `1024²` 8 epochs) with `--loops 2`, this milestone
 improves public `DIS5K-VD` (470) over `v0.1.3` (`F1 0.8876 → 0.8916`, `IoU 0.8234 → 0.8306`,
-`MAE 0.0362 → 0.0359` at `epoch-5`; `grad_MAE 0.01340 → 0.01291` at `epoch-7`). Formal release
-gates (`G0–G6` full acceptance report) have not yet been archived because the branch is still a
-research milestone and has not been merged to `main`.
+`MAE 0.0362 → 0.0359` at `epoch-5`; `grad_MAE 0.01340 → 0.01291` at `epoch-7`).
+
+The `feature/v0.4-clean-matting` research branch extends this opt-in surface (all default `false`/`0`,
+exported `[1,3,S,S] -> (mask, alpha, class)` tensor contract unchanged) with: `--clean-gate`
+(semantic-dominant `ConvSgg` + bidirectional `BoundaryRef`), `--global-context` (`S/32` GAP + `d=6`
+`AsppSqueeze`), `--slots-per-class` (decoupled multi-slot `LoopedDecoder` queries pooled via 4D
+softmax-weighted max), `--bg-clean-weight` (pure-background ghost-suppression loss), `--poster-aug`
+(synthetic margin overlay negative augmentation), and `--copypaste-prob` (training-split-only
+secondary foreground union composite). Formal release gates (`G0–G6` full acceptance report) have
+not yet been archived because these branches are research milestones and have not been merged to
+`main`.
 
 ## Record
 
