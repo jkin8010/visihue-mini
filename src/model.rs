@@ -104,7 +104,12 @@ impl VisiHueMini {
             backbone,
             decoder: LoopedDecoder::new(cfg.d_model, cfg.ffn_dim, cfg.max_loops, device),
             heads: Heads::new(cfg.d_model, cfg.feat_dim, cfg.num_classes, device),
-            pyramid: MultiScaleBiRefDecoder::new(cfg.d_model, cfg.feat_dim, device),
+            pyramid: MultiScaleBiRefDecoder::with_spatial_prior(
+                cfg.d_model,
+                cfg.feat_dim,
+                cfg.spatial_prior,
+                device,
+            ),
             query_bank: Initializer::Normal {
                 mean: 0.0,
                 std: 0.02,
@@ -185,6 +190,7 @@ impl VisiHueMini {
                 step,
                 cfg.backbone.nhead(),
                 bias.clone(),
+                cfg.half_head_bias,
             );
             let qn = self.decoder.final_norm.forward(q.clone());
             let coarse_mask = self

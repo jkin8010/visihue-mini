@@ -78,6 +78,14 @@ pub struct MiniConfig {
     /// before entering the ViT backbone. Defaults to false for legacy configs; new configs set true.
     #[serde(default)]
     pub backbone_norm: bool,
+    /// Attach the bottom-up hierarchical CNN SpatialPriorEncoder (S -> S/2 -> S/4 -> S/8) with
+    /// zero-initialized residual injection into the BiRef detail branches.
+    #[serde(default)]
+    pub spatial_prior: bool,
+    /// Apply mask-guided attention bias to only the first half of LoopedDecoder cross-attention
+    /// heads, keeping the remaining heads permanently global to prevent iterative thin-line erasure.
+    #[serde(default)]
+    pub half_head_bias: bool,
 }
 
 impl MiniConfig {
@@ -98,6 +106,8 @@ impl MiniConfig {
             adaptive: AdaptiveConfig::default(),
             unfreeze_blocks: 0,
             backbone_norm: true,
+            spatial_prior: false,
+            half_head_bias: false,
         }
     }
 

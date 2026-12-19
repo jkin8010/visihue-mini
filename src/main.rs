@@ -91,6 +91,12 @@ enum Cmd {
         /// Loop count baked into the graph.
         #[arg(long)]
         loops: Option<usize>,
+        /// Enable the CNN SpatialPriorEncoder when exporting freshly initialised weights.
+        #[arg(long)]
+        spatial_prior: bool,
+        /// Enable half-head global-view mask_bias when exporting freshly initialised weights.
+        #[arg(long)]
+        half_head_bias: bool,
         /// Also write Burn's own outputs next to the graph, for scripts/check_onnx.py.
         #[arg(long)]
         check: bool,
@@ -180,6 +186,12 @@ struct TrainCli {
     /// Enable synchronized training data augmentation (horizontal flip, random crop, RGB jitter).
     #[arg(long)]
     augment: bool,
+    /// Attach the bottom-up CNN SpatialPriorEncoder with zero-init residual injection into S/8..S.
+    #[arg(long)]
+    spatial_prior: bool,
+    /// Apply mask-guided attention bias to only half the cross-attention heads (keeps half global).
+    #[arg(long)]
+    half_head_bias: bool,
     #[arg(long, default_value_t = 1.0)]
     teacher_reliability: f32,
     #[arg(long, default_value_t = 50.0)]
@@ -225,6 +237,8 @@ fn run() -> Result<(), String> {
             let mut cfg = base_cfg(&cli.backbone, cli.size, cli.num_classes)?;
             cfg.unfreeze_blocks = cli.unfreeze_blocks;
             cfg.backbone_norm = !cli.no_backbone_norm;
+            cfg.spatial_prior = cli.spatial_prior;
+            cfg.half_head_bias = cli.half_head_bias;
             if cli.mask_grid == 0 {
                 return Err("--mask-grid must be greater than 0".to_string());
             }
@@ -368,11 +382,23 @@ fn run() -> Result<(), String> {
             size,
             num_classes,
             loops,
+            spatial_prior,
+            half_head_bias,
             check,
         } => {
             #[cfg(not(feature = "onnx"))]
             {
-                let _ = (ckpt, out, backbone, size, num_classes, loops, check);
+                let _ = (
+                    ckpt,
+                    out,
+                    backbone,
+                    size,
+                    num_classes,
+                    loops,
+                    spatial_prior,
+                    half_head_bias,
+                    check,
+                );
                 Err("onnx export needs --features onnx".to_string())
             }
             #[cfg(feature = "onnx")]
@@ -381,7 +407,9 @@ fn run() -> Result<(), String> {
                 let mut cfg = match &ckpt {
                     Some(dir) => train::cfg_from_dir(dir)?,
                     None => {
-                        let c = base_cfg(&backbone, size, num_classes)?;
+                        let mut c = base_cfg(&backbone, size, num_classes)?;
+                        c.spatial_prior = spatial_prior;
+                        c.half_head_bias = half_head_bias;
                         c.validate()?;
                         c
                     }

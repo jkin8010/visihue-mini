@@ -51,6 +51,14 @@ Private repositories on a plan without Actions minutes have no runner: the workf
 step. In that case the gate is the local run, and the report file is the only evidence — attach it to
 the release pull request and keep the same gate names.
 
+## Unreleased v0.3 architecture research surface
+
+The `feature/v0.3-spatial-prior` branch adds two opt-in `MiniConfig` / CLI flags (both default
+`false`, keeping legacy configs and exported `[1,3,S,S] -> (mask, alpha, class)` tensor contracts
+unchanged): `--spatial-prior` (bottom-up CNN `SpatialPriorEncoder` with zero-init residual
+injection into `S/8..S`) and `--half-head-bias` (apply `mask_bias` only to the first half of
+cross-attention heads so the second half retains global vision across loops).
+
 ## Record
 
 | version | date | commit | level | gates | report |

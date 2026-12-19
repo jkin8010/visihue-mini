@@ -130,13 +130,15 @@ pub fn run(args: &TrainArgs) -> Result<(), String> {
                 args.distill_weight, args.band_weight, args.teacher_reliability, args.binary_mask,
             ),
             format!(
-                "unfreeze_blocks={} warmup_steps={} lr_min_factor={} backbone_lr_scale={} edge_weight={} augment={}",
+                "unfreeze_blocks={} warmup_steps={} lr_min_factor={} backbone_lr_scale={} edge_weight={} augment={} spatial_prior={} half_head_bias={}",
                 args.cfg.unfreeze_blocks,
                 args.warmup_steps,
                 args.lr_min_factor,
                 args.backbone_lr_scale,
                 args.edge_weight,
                 args.augment,
+                args.cfg.spatial_prior,
+                args.cfg.half_head_bias,
             ),
             format!(
                 "source_cap={} aux_sources={:?}",

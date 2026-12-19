@@ -144,9 +144,9 @@ root/alphas/*.png     可选，灰度软 alpha 目标真值
 | 子命令 | 参数 |
 | --- | --- |
 | `bank` | `--data --out --backbone --size --num-classes --weights --limit` |
-| `train` | `--data --out --epochs --batch --lr --backbone --size --num-classes --mask-grid --loops --val-frac --val-every --bank --weights --init --limit --binary-mask --mask-targets --alpha-targets --distill-weight --band-weight --teacher-reliability --alpha-iou-weight --alpha-ssim-weight --ssim-radius --loss-guard --no-backbone-norm --backbone-lr-scale --edge-weight --augment --unfreeze-blocks --warmup-steps --lr-min-factor --boundary-band --boundary-gain --source-cap --aux-sources --tui` |
+| `train` | `--data --out --epochs --batch --lr --backbone --size --num-classes --mask-grid --loops --val-frac --val-every --bank --weights --init --limit --binary-mask --mask-targets --alpha-targets --distill-weight --band-weight --teacher-reliability --alpha-iou-weight --alpha-ssim-weight --ssim-radius --loss-guard --no-backbone-norm --backbone-lr-scale --edge-weight --augment --spatial-prior --half-head-bias --unfreeze-blocks --warmup-steps --lr-min-factor --boundary-band --boundary-gain --source-cap --aux-sources --tui` |
 | `eval` | `--ckpt --data --val-frac --bank --binary-mask --alpha-targets` |
-| `export` | `--ckpt --out --backbone --size --num-classes --loops --check` |
+| `export` | `--ckpt --out --backbone --size --num-classes --loops --spatial-prior --half-head-bias --check` |
 | `infer` | `--ckpt --image --out --loops --adaptive --bank` |
 | `convert` | `--weights --out --backbone --size --num-classes`（需 `--features pytorch`） |
 
@@ -206,6 +206,8 @@ python3 -m venv .venv && ./.venv/bin/pip install -r scripts/requirements.txt
 | `memory_top_k` | `8` | 启用外部原型库时每张图检索的原型数 |
 | `adaptive` | `AdaptiveConfig::default()` | 宿主侧三信号早停阈值 |
 | `unfreeze_blocks` | `0` | 保持可训练的末尾主干层数（`v0.1.0` 为 `4`） |
+| `spatial_prior` | `false` | 启用自底向上 CNN `SpatialPriorEncoder`（`S→S/8`）零初始化残差注入 |
+| `half_head_bias` | `false` | 仅对前一半交叉注意力头施加 `mask_bias`，后一半永久保持全局视野 |
 | `backbone_norm` | `true` | 送入 DINOv3 前的图内 LVD-1689M 均值/方差归一化 |
 
 ---
