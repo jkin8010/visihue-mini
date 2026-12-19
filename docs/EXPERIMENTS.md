@@ -448,6 +448,59 @@ image's, and HRSOD's CC-BY-NC-4.0 only applies to checkpoints distilled against 
 
 - The internal val and the test split disagree by roughly 2×; treat the test split as the metric
   that matters and the internal value as a progress signal only.
+
+## v0.2 Architecture Milestone: `SpatialPriorEncoder` + `half_head_bias` + `loops=2`
+
+Summary of the `feature/v0.3-spatial-prior` experiments evaluated strictly on the public
+**DIS5K-VD (470)** fine-detail benchmark (private evaluation sets, host details, and internal
+images are intentionally excluded from this repository).
+
+### Motivation & Changes
+
+1. **Loop count ablation**: On `v0.1.3`, reducing exported `loops` from `4` to `2` avoided
+   iterative collapse caused by repeated `bias_floor = -8.0` masking while slightly improving
+   accuracy and latency.
+2. **`--spatial-prior` (`SpatialPriorEncoder`)**: A lightweight 4-stage bottom-up CNN
+   (`S:16 → S/2:32 → S/4:48 → S/8:64`, ~0.33M params, +1.33 MB FP32 ONNX) taking `[RGB, HighFreq]`
+   (8 ch) with zero-initialized `1×1` residual projections into the `S/8..S` detail branches.
+3. **`--half-head-bias`**: Applies `mask_bias` only to the first half of cross-attention heads so
+   the remaining heads keep an unbiased global view across loop iterations.
+
+### Controlled findings
+
+- **Cold-starting new CNN weights in Stage 2 is under-trained**: Adding the 76 freshly initialized
+  `SpatialPriorEncoder` tensors directly to a Stage-1 checkpoint at low Stage-2 LR (`6e-5`,
+  2 short epochs) lowered training loss (`1.6555 → 1.5916`) but slightly trailed the control on
+  DIS5K-VD (`F1 0.8848` vs `0.8866`).
+- **Co-training from Stage 1 unlocks the architecture gain**: Re-training Stage 1 from Meta
+  DINOv3 ViT-B/16 (`512²`, 6 epochs, `lr=2e-4`, `--loops 2`) flipped DIS5K-VD against the `v0.1`
+  Stage-1 baseline (`169 wins / 92 losses`, `IoU 0.7914 → 0.7941`, `grad_MAE 0.01582 → 0.01561`).
+  Even a short 2-epoch Stage-2 validation (`1024²`, `--batch 1 --lr 3e-5`) then beat the Stage-2
+  control **160 wins / 65 losses** (`F1 0.8871` vs `0.8866`, `grad_MAE 0.01320` vs `0.01340`).
+
+### Full two-stage milestone (`DIS5K-VD`, 470 images, `1024²`)
+
+Recipe: Stage 1 `512²` (6 epochs, `batch=4`, `lr=2e-4`, `source_cap=1800`, `aux_sources=p3m`) →
+Stage 2 `1024²` (8 epochs, `batch=1`, `lr=3e-5`, `warmup_steps=400`, `source_cap=1600`,
+`aux_sources=p3m`, `boundary_gain=3`, `alpha_ssim_weight=1`, `--loops 2`). Using `--batch 1`
+avoids the 65,535 `matmul_naive` grid limit hit at `1024² × batch=2` on CubeCL 0.11.x CUDA.
+
+| Checkpoint | Loops | ONNX Size | `F1` ↑ | `IoU` ↑ | `MAE` ↓ | `grad_MAE` ↓ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `v0.1.3` (baseline) | 4 | 390.75 MB | 0.887622 | 0.823375 | 0.036238 | 0.013403 |
+| `v0.2` (`epoch-5`) | 2 | 392.06 MB | **0.891575** | **0.830566** | **0.035910** | 0.013021 |
+| `v0.2` (`epoch-7`) | 2 | 392.06 MB | 0.890866 | 0.829972 | 0.036732 | **0.012911** |
+
+- `v0.2 epoch-7` vs `v0.1.3`: **231 wins / 52 losses** (`|ΔMAE| > 0.001`).
+- `v0.2 epoch-5` vs `v0.2 epoch-7`: **61 wins / 32 losses** on DIS5K-VD (`|ΔMAE| > 0.001`).
+- Latency overhead on CUDA at `1024²`: `+8.1 ms` (`+9.0%`).
+
+### Open gap for next iteration
+
+- Solid, textureless flat foreground shapes on uniform high-contrast backgrounds can be hollowed
+  out (only outer edges retained). This occurred identically at both `epoch-5` and `epoch-7`,
+  indicating an early-training bias rather than late-epoch overfitting. Future work should test
+  a 2×2 ablation of `--spatial-prior` vs `--half-head-bias` and soft-teacher distillation.
 - Bilinear upsampling has no CUDA backward, so the head upsamples with nearest; edges are blockier
   than the bilinear model the ONNX graph will export.
 - HRSOD is CC-BY-NC-4.0, so any checkpoint distilled against its teacher cache carries a

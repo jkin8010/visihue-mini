@@ -51,13 +51,18 @@ Private repositories on a plan without Actions minutes have no runner: the workf
 step. In that case the gate is the local run, and the report file is the only evidence — attach it to
 the release pull request and keep the same gate names.
 
-## Unreleased v0.3 architecture research surface
+## Unreleased v0.2 architecture milestone (`feature/v0.3-spatial-prior`)
 
 The `feature/v0.3-spatial-prior` branch adds two opt-in `MiniConfig` / CLI flags (both default
 `false`, keeping legacy configs and exported `[1,3,S,S] -> (mask, alpha, class)` tensor contracts
 unchanged): `--spatial-prior` (bottom-up CNN `SpatialPriorEncoder` with zero-init residual
-injection into `S/8..S`) and `--half-head-bias` (apply `mask_bias` only to the first half of
-cross-attention heads so the second half retains global vision across loops).
+injection into `S/8..S`, ~0.33M params, +1.33 MB ONNX) and `--half-head-bias` (apply `mask_bias`
+only to the first half of cross-attention heads so the second half retains global vision across
+loops). Trained end-to-end (`512²` 6 epochs → `1024²` 8 epochs) with `--loops 2`, this milestone
+improves public `DIS5K-VD` (470) over `v0.1.3` (`F1 0.8876 → 0.8916`, `IoU 0.8234 → 0.8306`,
+`MAE 0.0362 → 0.0359` at `epoch-5`; `grad_MAE 0.01340 → 0.01291` at `epoch-7`). Formal release
+gates (`G0–G6` full acceptance report) have not yet been archived because the branch is still a
+research milestone and has not been merged to `main`.
 
 ## Record
 

@@ -37,6 +37,21 @@ English | [简体中文](README.zh-CN.md)
 | `model_fp16.onnx` | W16A32 | **195.8 MB** | **2.00× (-49.9%)** | **0.9552** | **0.0152** | **0.5283** | **242/321 (75.4%)** | **0.9852** | **0.0236** | `1.3e-5` | **PASS** |
 | `model_int8_w8a32.onnx` | Per-Ch W8A32 | **101.3 MB** | **3.86× (-74.1%)** | **0.9551** | **0.0153** | **0.5264** | **246/321 (76.6%)** | **0.9852** | **0.0234** | `5.3e-4` | **PASS** |
 
+### 3. Research Milestone: `v0.2` (`SpatialPriorEncoder` + `half_head_bias` + `loops=2`)
+
+On branch `feature/v0.3-spatial-prior` (not yet released to `main`), training the two opt-in
+architecture flags from Stage 1 (`512²`, 6 epochs) through Stage 2 (`1024²`, 8 epochs) at
+`--loops 2` improves the public **DIS5K-VD (470)** fine-detail benchmark over `v0.1.3` with
+minimal overhead (`+1.33 MB` / `+0.34%` FP32 ONNX, `+9%` CUDA latency):
+
+| Model | Loops | ONNX Size | DIS5K-VD `F1` ↑ | DIS5K-VD `IoU` ↑ | DIS5K-VD `MAE` ↓ | DIS5K-VD `grad_MAE` ↓ | Win/Loss vs `v0.1.3` (`\|ΔMAE\|>0.001`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `v0.1.3` (baseline) | 4 | 390.8 MB | 0.8876 | 0.8234 | 0.0362 | 0.01340 | — |
+| **`v0.2` (`epoch-5`)** | 2 | 392.1 MB | **0.8916** | **0.8306** | **0.0359** | 0.01302 | peak public GT accuracy |
+| **`v0.2` (`epoch-7`)** | 2 | 392.1 MB | 0.8909 | 0.8300 | 0.0367 | **0.01291** | **231 wins / 52 losses (4.44 : 1)** |
+
+*Tip for `1024²` Stage-2 training on CubeCL 0.11.x CUDA backends: use `--batch 1 --lr 3e-5 --warmup-steps 400` (equivalent to `--batch 2 --lr 6e-5 --warmup-steps 200`) to stay below the 65,535 `matmul_naive` grid limit.*
+
 **Parameter breakdown (`97.62 M` total)**: `DINOv3 ViT-B/16` backbone `85.70 M` (blocks `1–8` frozen, `9–12` fine-tuned) · shared looped cross-attention decoder `8.88 M` (`4` loops reusing `1` body) · 6-scale high-frequency BiRef pyramid `2.69 M` · spatial/class heads + `ImageNetNorm` + `query_bank` `0.35 M`.
 
 ---
