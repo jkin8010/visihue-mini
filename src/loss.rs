@@ -46,24 +46,26 @@ pub fn dice(
     ignore_index: i64,
     weight: Option<Tensor<4>>,
 ) -> Tensor<1> {
-    let [_b, c, _h, _w] = logits.dims();
+    let [b, c, h, w] = logits.dims();
     let (one_hot, mask) = split_target(target, c, ignore_index);
     let mask4 = mask.unsqueeze_dim::<4>(1);
     let probs = activation::softmax(logits, 1) * mask4.clone();
     let target4 = one_hot * mask4;
-    let support = target4
-        .clone()
-        .sum_dims(&[0, 2, 3])
-        .greater_elem(0.0)
-        .float();
+    let sum_per_class = |t: Tensor<4>| {
+        t.permute([1, 0, 2, 3])
+            .reshape([c, b * h * w])
+            .sum_dim(1)
+            .reshape([c])
+    };
+    let support = sum_per_class(target4.clone()).greater_elem(0.0).float();
     let (inter, card) = match weight {
-        Some(w) => (
-            (probs.clone() * target4.clone() * w.clone()).sum_dims(&[0, 2, 3]),
-            ((probs.powf_scalar(2.0) + target4.powf_scalar(2.0)) * w).sum_dims(&[0, 2, 3]),
+        Some(wt) => (
+            sum_per_class(probs.clone() * target4.clone() * wt.clone()),
+            sum_per_class((probs.powf_scalar(2.0) + target4.powf_scalar(2.0)) * wt),
         ),
         None => (
-            (probs.clone() * target4.clone()).sum_dims(&[0, 2, 3]),
-            (probs.powf_scalar(2.0) + target4.powf_scalar(2.0)).sum_dims(&[0, 2, 3]),
+            sum_per_class(probs.clone() * target4.clone()),
+            sum_per_class(probs.powf_scalar(2.0) + target4.powf_scalar(2.0)),
         ),
     };
     let score = (inter * 2.0 + 1.0) / (card + 1.0);
@@ -206,9 +208,14 @@ fn box_mean(t: &Tensor<4>, radius: usize) -> Tensor<4> {
 }
 
 /// Per-sample soft Jaccard loss on a single-channel probability map.
+/// Uses single-axis `sum_dim(1)` on `[B, C*H*W]` to avoid CubeCL multi-axis `sum_dims` bugs at `B=1`.
 pub fn iou_loss(prob: Tensor<4>, target: Tensor<4>) -> Tensor<1> {
-    let inter = (prob.clone() * target.clone()).sum_dims(&[1, 2, 3]);
-    let union = prob.sum_dims(&[1, 2, 3]) + target.sum_dims(&[1, 2, 3]) - inter.clone();
+    let [b, c, h, w] = prob.dims();
+    let n = c * h * w;
+    let p = prob.reshape([b, n]);
+    let t = target.reshape([b, n]);
+    let inter = (p.clone() * t.clone()).sum_dim(1);
+    let union = p.sum_dim(1) + t.sum_dim(1) - inter.clone();
     let iou = (inter + 1.0) / (union + 1.0);
     iou.neg().add_scalar(1.0).mean()
 }
@@ -368,11 +375,32 @@ pub fn boundary_edge_loss(
     acc.expect("non-empty").div_scalar(n)
 }
 
+/// Exact 4D area-average downsampling for integer power-of-2 scale factors (avoids CUDA
+/// bilinear-downsampling & avg_pool2d quirks), falling back to `upsample` otherwise.
+fn downsample_area(target: Tensor<4>, ah: usize, aw: usize) -> Tensor<4> {
+    let [b, c, h, w] = target.dims();
+    if h == ah && w == aw {
+        return target;
+    }
+    if c == 1 && h > ah && w > aw && h.is_multiple_of(ah) && w.is_multiple_of(aw) {
+        let fh = h / ah;
+        let fw = w / aw;
+        target
+            .reshape([b, ah, fh, w])
+            .mean_dim(2)
+            .reshape([b, ah, aw, fw])
+            .mean_dim(3)
+            .reshape([b, 1, ah, aw])
+    } else {
+        crate::head::upsample(target, ah, aw)
+    }
+}
+
 /// Multi-scale deep supervision (BCE + optional IoU) across intermediate stages `s0..s4`.
 ///
-/// Downsamples the ground-truth `target` to each auxiliary head's native `[ah, aw]` grid instead
-/// of upsampling coarse `32x32` logits 32x to `1024x1024`, giving honest fractional area targets
-/// on boundary cells and avoiding late-epoch coarse BCE blow-up.
+/// Downsamples the ground-truth `target` via exact area averaging to each auxiliary head's native
+/// `[ah, aw]` grid instead of upsampling coarse `32x32` logits 32x to `1024x1024`, giving honest
+/// fractional area targets on boundary cells and avoiding late-epoch coarse BCE blow-up.
 pub fn multiscale_alpha_loss(
     aux_alphas: &[Tensor<4>],
     target: &Tensor<4>,
@@ -383,7 +411,7 @@ pub fn multiscale_alpha_loss(
     let mut acc: Option<Tensor<1>> = None;
     for a_logit in aux_alphas {
         let [_, _, ah, aw] = a_logit.dims();
-        let t_scale = crate::head::upsample(target.clone().detach(), ah, aw).detach();
+        let t_scale = downsample_area(target.clone().detach(), ah, aw).detach();
         let mut term = bce_with_logits(a_logit.clone(), t_scale.clone()).mean();
         if iou_weight > 0.0 {
             term = term + iou_loss(activation::sigmoid(a_logit.clone()), t_scale) * iou_weight;
@@ -587,5 +615,30 @@ mod tests {
             l_ghost > l_clean + 0.02,
             "background ghost must increase loss: {l_ghost} vs {l_clean}"
         );
+    }
+
+    #[test]
+    fn downsample_area_computes_exact_block_means_and_keeps_multiscale_bounded() {
+        let device = Device::default();
+        // 4x4 target with top-left 2x2 block = 1.0, rest 0.0; area-downsampled to 2x2 must be [1,0;0,0].
+        let mut t = vec![0.0f32; 16];
+        for y in 0..2 {
+            for x in 0..2 {
+                t[y * 4 + x] = 1.0;
+            }
+        }
+        let target = Tensor::<4>::from_data(TensorData::new(t, [1, 1, 4, 4]), &device);
+        let ds: Vec<f32> = downsample_area(target.clone(), 2, 2)
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+        assert_eq!(ds, vec![1.0, 0.0, 0.0, 0.0]);
+
+        let aux = vec![
+            Tensor::<4>::zeros([1, 1, 2, 2], &device),
+            Tensor::<4>::zeros([1, 1, 4, 4], &device),
+        ];
+        let loss = multiscale_alpha_loss(&aux, &target, 1.0).into_scalar::<f32>();
+        assert!(loss.is_finite() && loss < 2.0, "got {loss}");
     }
 }
