@@ -171,3 +171,51 @@ pub fn mask_bias_slotted(
             .reshape([b, 1, c * m, s])
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use burn::tensor::TensorData;
+
+    #[test]
+    fn slot_layout_is_class_major_across_readouts() {
+        let device = Device::default();
+        let (b, c, m, d, feat) = (1, 3, 2, 6, 4);
+        let lq = c * m;
+        let heads = Heads::new(d, feat, c, &device);
+
+        // Class-major slotted queries [b, c*m, d] -> [b, c, h, w] & [b, c, c]
+        let q_vals: Vec<f32> = (0..b * lq * d)
+            .map(|i| ((i * 13) % 29) as f32 / 29.0)
+            .collect();
+        let queries = Tensor::<3>::from_data(TensorData::new(q_vals, [b, lq, d]), &device);
+        let spatial = Tensor::<4>::ones([b, feat, 4, 4], &device);
+
+        let masks = heads.mask_logits_slotted(queries.clone(), spatial, [8, 8], m);
+        assert_eq!(masks.dims(), [b, c, 8, 8]);
+        let cls = heads.class_logits_slotted(queries, m);
+        assert_eq!(cls.dims(), [b, c, c]);
+
+        // Verify class-major replication in mask_bias_slotted: rows c*m..(c+1)*m must be identical.
+        let mut ml = vec![-2.0f32; b * c * 4 * 4];
+        for cls_idx in 0..c {
+            ml[cls_idx * 16 + cls_idx] = 4.0;
+        }
+        let mask_logits = Tensor::<4>::from_data(TensorData::new(ml, [b, c, 4, 4]), &device);
+        let bias = mask_bias_slotted(mask_logits, 4, 0.5, -8.0, m);
+        assert_eq!(bias.dims(), [b, 1, lq, 16]);
+        let data: Vec<f32> = bias.into_data().try_to_vec::<f32>().unwrap();
+        for cls_idx in 0..c {
+            let row0 = &data[(cls_idx * m) * 16..(cls_idx * m + 1) * 16];
+            for slot in 1..m {
+                let row_s = &data[(cls_idx * m + slot) * 16..(cls_idx * m + slot + 1) * 16];
+                assert_eq!(row0, row_s, "class {cls_idx} slot {slot} diverged");
+            }
+        }
+        assert_ne!(
+            &data[0..16],
+            &data[m * 16..(m + 1) * 16],
+            "distinct classes must carry distinct spatial priors"
+        );
+    }
+}

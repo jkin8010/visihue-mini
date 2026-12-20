@@ -429,7 +429,7 @@ pub fn multiscale_alpha_loss(
 /// ghost outlines cleanly to `0.000` without penalizing foreground or genuine soft transitions.
 pub fn bg_clean_loss(logits: Tensor<4>, target: Tensor<4>) -> Tensor<1> {
     let bg_mask = target.detach().lower_elem(0.02).float();
-    let zero_target = logits.clone().zeros_like();
+    let zero_target = logits.zeros_like();
     let fp_bce = bce_with_logits(logits, zero_target);
     let num = (fp_bce * bg_mask.clone()).mean();
     let den = bg_mask.mean().clamp_min(1e-6);

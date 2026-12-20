@@ -153,8 +153,9 @@ fn attend(
         Some(bias) if half_head_bias && nhead >= 2 => {
             let half = nhead / 2;
             let [_, _, blq, bs] = bias.dims();
-            let biased = bias.clone().expand([b, half, blq, bs]);
-            let unbiased = bias.mul_scalar(0.0).expand([b, nhead - half, blq, bs]);
+            let zeros = bias.zeros_like();
+            let biased = bias.expand([b, half, blq, bs]);
+            let unbiased = zeros.expand([b, nhead - half, blq, bs]);
             scores + Tensor::cat(vec![biased, unbiased], 1)
         }
         Some(bias) => scores + bias,

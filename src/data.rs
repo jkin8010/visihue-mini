@@ -323,20 +323,24 @@ impl PairDataset {
                         let pick = (lcg_next(&mut cp_seed) * self.donor_pool.len() as f32).floor()
                             as usize;
                         let donor_idx = self.donor_pool[pick.min(self.donor_pool.len() - 1)];
-                        if donor_idx != indices[sample]
-                            && let Ok((d_img, _, d_alpha, _)) = self.decode_one(donor_idx, s)
-                        {
-                            paste_secondary_subject(
-                                img_slice,
-                                mask_slice,
-                                alpha_slice,
-                                mt_slice.as_deref_mut(),
-                                at_slice.as_deref_mut(),
-                                &d_img,
-                                &d_alpha,
-                                s,
-                                cp_seed,
-                            );
+                        if donor_idx != indices[sample] {
+                            match self.decode_one(donor_idx, s) {
+                                Ok((d_img, d_mask, d_alpha, _)) => paste_secondary_subject(
+                                    img_slice,
+                                    mask_slice,
+                                    alpha_slice,
+                                    mt_slice.as_deref_mut(),
+                                    at_slice.as_deref_mut(),
+                                    &d_img,
+                                    &d_mask,
+                                    &d_alpha,
+                                    s,
+                                    cp_seed,
+                                ),
+                                Err(err) => eprintln!(
+                                    "copypaste donor decode failed for idx {donor_idx}: {err}"
+                                ),
+                            }
                         }
                     }
                 }
@@ -669,6 +673,7 @@ fn paste_secondary_subject(
     mut mask_target: Option<&mut [f32]>,
     mut alpha_target: Option<&mut [f32]>,
     donor_img: &[f32],
+    donor_mask: &[i64],
     donor_alpha: &[f32],
     s: usize,
     mut seed: u64,
@@ -741,7 +746,10 @@ fn paste_secondary_subject(
             let old_a = alpha[dst_idx];
             alpha[dst_idx] = (1.0 - (1.0 - old_a) * (1.0 - da)).clamp(0.0, 1.0);
             if da >= 0.5 {
-                mask[dst_idx] = 1;
+                mask[dst_idx] = match donor_mask[src_idx] {
+                    0 | 255 => 1,
+                    id => id,
+                };
             }
             if let Some(ref mut mt) = mask_target {
                 let old_t = mt[dst_idx];
@@ -1127,11 +1135,13 @@ mod augment_tests {
         }
         let fg_before: usize = mask.iter().filter(|&&v| v == 1).count();
 
-        // Donor foreground block
+        // Donor foreground block (class id 3 to also verify multi-class id preservation).
         let donor_img = vec![0.2f32; 3 * area];
+        let mut donor_mask = vec![0i64; area];
         let mut donor_alpha = vec![0.0f32; area];
         for y in 10..30 {
             for x in 10..30 {
+                donor_mask[y * s + x] = 3;
                 donor_alpha[y * s + x] = 1.0;
             }
         }
@@ -1142,14 +1152,16 @@ mod augment_tests {
             Some(&mut mt),
             Some(&mut at),
             &donor_img,
+            &donor_mask,
             &donor_alpha,
             s,
             12345,
         );
-        let fg_after_cp: usize = mask.iter().filter(|&&v| v == 1).count();
+        let fg_after_cp: usize = mask.iter().filter(|&&v| v > 0).count();
+        let pasted_class3: usize = mask.iter().filter(|&&v| v == 3).count();
         assert!(
-            fg_after_cp > fg_before,
-            "copy-paste must expand foreground union: {fg_after_cp} vs {fg_before}"
+            fg_after_cp > fg_before && pasted_class3 > 0,
+            "copy-paste must expand foreground union and preserve donor class id: {fg_after_cp} vs {fg_before}, class3={pasted_class3}"
         );
         for idx in 0..area {
             assert!(
@@ -1158,7 +1170,7 @@ mod augment_tests {
             );
         }
 
-        // Apply poster overlays across multiple seeds and verify stamped overlays never turn FG=1.
+        // Apply poster overlays across multiple seeds and verify stamped overlays never turn FG>0.
         for seed in 1u64..20 {
             let mut img2 = img.clone();
             let mut mask2 = mask.clone();
@@ -1174,7 +1186,7 @@ mod augment_tests {
                 s,
                 seed * 997,
             );
-            let fg_after_overlay: usize = mask2.iter().filter(|&&v| v == 1).count();
+            let fg_after_overlay: usize = mask2.iter().filter(|&&v| v > 0).count();
             assert!(
                 fg_after_overlay <= fg_after_cp,
                 "poster overlays are strictly negative (background) and must never add FG"

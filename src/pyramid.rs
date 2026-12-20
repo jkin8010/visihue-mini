@@ -1059,4 +1059,32 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn biref_decoder_forward_with_spatial_prior_clean_gate_and_global_context() {
+        let device = Device::default();
+        let (d_model, feat_dim, side, grid) = (32, 16, 64, 4);
+        let dec = MultiScaleBiRefDecoder::with_options(d_model, feat_dim, true, true, &device);
+        let image = Tensor::<4>::ones([1, 3, side, side], &device).mul_scalar(0.5);
+        let layers: [Tensor<3>; 4] = std::array::from_fn(|_| {
+            Tensor::<3>::ones([1, grid * grid, d_model], &device).mul_scalar(0.1)
+        });
+        let fg_query = Tensor::<2>::ones([1, d_model], &device).mul_scalar(0.2);
+        let coarse_fg = Tensor::<4>::ones([1, 1, grid, grid], &device).mul_scalar(0.5);
+
+        for clean_gate in [false, true] {
+            let out = dec.forward(
+                image.clone(),
+                &layers,
+                grid,
+                fg_query.clone(),
+                coarse_fg.clone(),
+                clean_gate,
+            );
+            assert_eq!(out.alpha.dims(), [1, 1, side, side]);
+            assert_eq!(out.mask_feat.dims(), [1, feat_dim, side / 4, side / 4]);
+            assert_eq!(out.aux_alphas.len(), 5);
+            assert_eq!(out.edge_logits.len(), 4);
+        }
+    }
 }

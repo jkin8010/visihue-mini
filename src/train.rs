@@ -200,6 +200,9 @@ pub fn run(args: &TrainArgs) -> Result<(), String> {
     if train_idx.is_empty() {
         return Err("training split is empty".into());
     }
+    if (args.poster_aug || args.copypaste_prob > 0.0) && !args.augment {
+        return Err("--poster-aug and --copypaste-prob require --augment".to_string());
+    }
     if args.copypaste_prob > 0.0 {
         dataset = dataset.with_copypaste(args.copypaste_prob, train_idx.clone());
     }
@@ -352,9 +355,10 @@ pub fn run(args: &TrainArgs) -> Result<(), String> {
                 let alpha_part = alpha_term.into_scalar::<f32>();
                 let aux_part = aux_alpha_term.into_scalar::<f32>();
                 let edge_part = edge_term.map(|t| t.into_scalar::<f32>()).unwrap_or(0.0);
+                let bg_part = bg_clean_term.map(|t| t.into_scalar::<f32>()).unwrap_or(0.0);
                 let distill_part = distill_term.map(|t| t.into_scalar::<f32>()).unwrap_or(0.0);
                 return Err(format!(
-                    "loss {loss_value:.4} rejected at epoch {epoch} batch {}: mask {mask_part:.4} matte {alpha_part:.4} aux {aux_part:.4} edge {edge_part:.4} distill {distill_part:.4} (guard {})",
+                    "loss {loss_value:.4} rejected at epoch {epoch} batch {}: mask {mask_part:.4} matte {alpha_part:.4} aux {aux_part:.4} edge {edge_part:.4} bg {bg_part:.4} distill {distill_part:.4} (guard {})",
                     batches + 1,
                     args.loss_guard
                 ));

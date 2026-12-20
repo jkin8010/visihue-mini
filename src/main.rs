@@ -201,7 +201,7 @@ struct TrainCli {
     /// Stamp synthetic promotional banners/badges/text bars onto margins as background (`--augment`).
     #[arg(long)]
     poster_aug: bool,
-    /// Probability of pasting a resized secondary foreground object from the training split.
+    /// Probability of pasting a resized secondary foreground object from the training split (requires `--augment`).
     #[arg(long, default_value_t = 0.0)]
     copypaste_prob: f32,
     /// Attach the bottom-up CNN SpatialPriorEncoder with zero-init residual injection into S/8..S.
