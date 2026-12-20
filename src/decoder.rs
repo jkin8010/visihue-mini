@@ -81,6 +81,9 @@ impl LoopedDecoder {
     }
 
     /// One reasoning step. `bias` is the mask-guided attention prior, `[B, 1, Lq, S]`.
+    /// When `half_head_bias` is true and `nhead >= 2`, only the first `nhead / 2` cross-attention
+    /// heads receive `bias`; the remaining heads keep an unbiased global view over all visual tokens.
+    #[allow(clippy::too_many_arguments)]
     pub fn step(
         &self,
         q: Tensor<3>,
@@ -89,6 +92,7 @@ impl LoopedDecoder {
         step: usize,
         nhead: usize,
         bias: Option<Tensor<4>>,
+        half_head_bias: bool,
     ) -> Tensor<3> {
         let d = q.dims()[2];
         let mods = self.step_mod.val().narrow(0, step, 1);
@@ -104,12 +108,14 @@ impl LoopedDecoder {
         let sq = self.self_q.forward(qs.clone());
         let sk = self.self_k.forward(qs.clone());
         let sv = self.self_v.forward(qs);
-        let q = q + self.self_out.forward(attend(sq, sk, sv, nhead, None));
+        let q = q + self
+            .self_out
+            .forward(attend(sq, sk, sv, nhead, None, false));
 
         // 2. cross-attention to the frozen visual memory (adaln + mask guidance)
         let qc = modulate(self.norm_cross.forward(q.clone()), g_c, b_c);
         let qp = self.q_proj.forward(qc);
-        let q = q + attend(qp, k, v, nhead, bias);
+        let q = q + attend(qp, k, v, nhead, bias, half_head_bias);
 
         // 3. FFN (adaln) with contraction-damped residual
         let qf = modulate(self.norm_ffn.forward(q.clone()), g_f, b_f);
@@ -132,6 +138,7 @@ fn attend(
     v: Tensor<3>,
     nhead: usize,
     bias: Option<Tensor<4>>,
+    half_head_bias: bool,
 ) -> Tensor<3> {
     let [b, lq, d] = q.dims();
     let s = k.dims()[1];
@@ -143,6 +150,14 @@ fn attend(
         .matmul(k.swap_dims(2, 3))
         .mul_scalar(1.0 / (hd as f32).sqrt());
     let scores = match bias {
+        Some(bias) if half_head_bias && nhead >= 2 => {
+            let half = nhead / 2;
+            let [_, _, blq, bs] = bias.dims();
+            let zeros = bias.zeros_like();
+            let biased = bias.expand([b, half, blq, bs]);
+            let unbiased = zeros.expand([b, nhead - half, blq, bs]);
+            scores + Tensor::cat(vec![biased, unbiased], 1)
+        }
         Some(bias) => scores + bias,
         None => scores,
     };
@@ -150,4 +165,72 @@ fn attend(
         .matmul(v)
         .swap_dims(1, 2)
         .reshape([b, lq, d])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use burn::tensor::TensorData;
+
+    #[test]
+    fn half_head_bias_preserves_unbiased_global_heads() {
+        let device = Device::default();
+        let (b, lq, s, nhead, hd) = (1, 2, 4, 4, 2);
+        let d = nhead * hd;
+        let q = Tensor::<3>::ones([b, lq, d], &device);
+        let k = Tensor::<3>::from_data(
+            TensorData::new(
+                (0..b * s * d).map(|i| (i % 5) as f32 * 0.1).collect(),
+                [b, s, d],
+            ),
+            &device,
+        );
+        let v = Tensor::<3>::from_data(
+            TensorData::new(
+                (0..b * s * d).map(|i| (i as f32) * 0.05).collect(),
+                [b, s, d],
+            ),
+            &device,
+        );
+        let bias = Tensor::<4>::from_data(
+            TensorData::new(
+                vec![0.0f32, -8.0, -8.0, -8.0, -8.0, -8.0, -8.0, 0.0],
+                [b, 1, lq, s],
+            ),
+            &device,
+        );
+
+        let no_bias: Vec<f32> = attend(q.clone(), k.clone(), v.clone(), nhead, None, true)
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        let half: Vec<f32> = attend(
+            q.clone(),
+            k.clone(),
+            v.clone(),
+            nhead,
+            Some(bias.clone()),
+            true,
+        )
+        .into_data()
+        .try_to_vec()
+        .unwrap();
+        let full: Vec<f32> = attend(q, k, v, nhead, Some(bias), false)
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+
+        let half_dim = (nhead / 2) * hd;
+        for row in 0..lq {
+            let base = row * d;
+            // First half of heads must match full-biased attention.
+            for j in 0..half_dim {
+                assert!((half[base + j] - full[base + j]).abs() < 1e-5);
+            }
+            // Second half of heads must match completely unbiased global attention.
+            for j in half_dim..d {
+                assert!((half[base + j] - no_bias[base + j]).abs() < 1e-5);
+            }
+        }
+    }
 }

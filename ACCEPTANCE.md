@@ -51,6 +51,31 @@ Private repositories on a plan without Actions minutes have no runner: the workf
 step. In that case the gate is the local run, and the report file is the only evidence — attach it to
 the release pull request and keep the same gate names.
 
+## `v0.2.0` Architecture & CLI Surface
+
+`v0.2.0` adds opt-in `MiniConfig` / CLI flags (all defaulting to `false`/`0` so legacy `v0.1.x`
+configs and the exported `[1, 3, S, S] -> (mask, alpha, class)` ONNX tensor contract remain
+unchanged):
+
+- `--spatial-prior`: bottom-up CNN `SpatialPriorEncoder` (`S:16 -> S/8:64`, ~0.33M params) with
+  zero-init residual injection into `S/8..S`.
+- `--half-head-bias`: apply `mask_bias` only to the first half of cross-attention heads so the
+  second half keeps a global view across loops.
+- `--clean-gate`: semantic-dominant `ConvSgg` (no `+1.0` open bias) and bidirectional `BoundaryRef`
+  (`y * 2 * sigmoid(attn)`).
+- `--global-context`: `S/32` `AsppSqueeze` `d = 6` dilation and Global Average Pooling (GAP).
+- `--slots-per-class`: decoupled multi-slot `LoopedDecoder` queries pooled per class via 4D
+  softmax-weighted smooth max (`4` in `v0.2.0`).
+- `--bg-clean-weight`, `--poster-aug`, `--copypaste-prob`: teacher-guarded pure-background
+  ghost suppression (`max(alpha_target, teacher) < 0.02`), synthetic margin overlays, and
+  training-split-only secondary foreground union composites.
+
+Full `v0.2.0` `1024²` release ONNX verification (`model.onnx`, `392.9 MB`, `98.14 M` params,
+`loops = 2`): Burn vs ORT parity `rel ≤ 5.216e-6`, `dead weights: none`; official CPU G6 gate over
+41 out-of-domain real photos **PASS** (`thin 0.5095 >= 0.50`, `holes 254/321 = 0.7913 >= 0.50`,
+`core 0.9861 >= 0.95`, `soft 0.0227 <= 0.05`); W16A32 (`196.8 MB`, drift `1.2e-5`) and Per-Channel
+W8A32 (`104.0 MB`, drift `4.3e-4`) variants also pass G6.
+
 ## Record
 
 | version | date | commit | level | gates | report |
@@ -59,6 +84,7 @@ the release pull request and keep the same gate names.
 | 0.1.1 | 2026-12-15 | `55e9e4c` | full | G0-G5 pass, G6 skipped (gate env not set), onnx parity rel ≤ 2.056e-06, 22 unit + 5 smoke tests (onnx: 23 + 5) | `acceptance-0.1.1-20261215T103210.md`, attached to the release |
 | 0.1.2 | 2026-12-15 | `bf9bf01` | full | G0-G5 pass, G6 skipped (gate env not set), onnx parity rel ≤ 2.710e-06, 22 unit + 5 smoke tests (onnx: 23 + 5) | `acceptance-0.1.2-20261215T183237.md`, attached to the release |
 | 0.1.3 | 2026-12-15 | `ff601a3` | full | G0-G5 pass, G6 skipped (gate env not set), onnx parity rel ≤ 3.193e-06, 22 unit + 5 smoke tests (onnx: 23 + 5) | `acceptance-0.1.3-20261215T192604.md`, attached to the release |
+| 0.2.0 | 2026-12-20 | `9464f42` | full | G0-G5 pass (local), G6 pass on shipped `1024²` ONNX (`thin 0.5095`, `holes 254/321 = 0.7913`, `core 0.9861`, `soft 0.0227`), onnx parity rel ≤ 2.265e-06 (`1024²` ≤ 5.216e-06), 30 unit + 7 smoke tests (onnx: 31 + 7), `ocr review` 0 critical/high | `acceptance-0.2.0-20261220T235501.md` |
 
 Fill one row per released version, with the report file name.
 

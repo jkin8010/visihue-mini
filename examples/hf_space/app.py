@@ -1,4 +1,4 @@
-"""Hugging Face Space (Gradio) & standalone ONNX Runtime demo for visihue-mini v0.1.0.
+"""Hugging Face Space (Gradio) & standalone ONNX Runtime demo for visihue-mini v0.2.0.
 
 High-resolution pipeline (> 1024 px):
 1. Keep the user's original high-resolution RGB image untouched (up to `max_output_side`, default 4096 px).
@@ -65,9 +65,9 @@ except ValueError:
     _HF_REQUEST_TIMEOUT = 8.0
 
 VARIANTS: dict[str, str] = {
-    "FP16 (W16A32 · 195.8 MB · Recommended)": "model_fp16.onnx",
-    "INT8 (Per-Channel W8A32 · 101.3 MB · Compact)": "model_int8_w8a32.onnx",
-    "FP32 (Full Precision · 390.8 MB)": "model.onnx",
+    "FP16 (W16A32 · 196.8 MB · Recommended)": "model_fp16.onnx",
+    "INT8 (Per-Channel W8A32 · 104.0 MB · Compact)": "model_int8_w8a32.onnx",
+    "FP32 (Full Precision · 392.9 MB)": "model.onnx",
 }
 FALLBACK_FILENAMES = ("model_fp16.onnx", "model_int8_w8a32.onnx", "model.onnx")
 
@@ -790,10 +790,11 @@ def run_demo(
 def build_ui():
     import gradio as gr
 
-    with gr.Blocks(title="visihue-mini v0.1.0 — High-Frequency Matting") as demo:
+    with gr.Blocks(title="visihue-mini v0.2.0 — High-Frequency Matting") as demo:
         gr.Markdown(
-            "## visihue-mini v0.1.0 — High-Frequency 1024×1024 Image Matting (ONNX)\n"
-            "Looped DINOv3 ViT-B/16 (`loops = 4`) + 6-scale high-frequency BiRef decoder "
+            "## visihue-mini v0.2.0 — High-Frequency 1024×1024 Image Matting (ONNX)\n"
+            "Looped DINOv3 ViT-B/16 (`loops = 2`, 4 decoupled slots/class, half-head mask bias) + "
+            "bottom-up `SpatialPriorEncoder` + 6-scale high-frequency BiRef decoder with clean gating "
             "(`S/32 → S/16 → S/8 → S/4 → S/2 → S`). Images larger than `1024×1024` keep their "
             "original resolution (up to 4096 px on the longest side) for the final cutout while inferring "
             "the mask at `1024×1024`."
@@ -803,7 +804,7 @@ def build_ui():
                 inp_image = gr.Image(type="pil", image_mode="RGBA", label="Input Photo")
                 variant = gr.Dropdown(
                     choices=list(VARIANTS.keys()),
-                    value="FP16 (W16A32 · 195.8 MB · Recommended)",
+                    value="FP16 (W16A32 · 196.8 MB · Recommended)",
                     label="ONNX Precision Variant",
                 )
                 bg_choice = gr.Dropdown(

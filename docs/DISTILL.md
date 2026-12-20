@@ -21,7 +21,7 @@ backbone grid and feature-level terms are possible, not just output matching.
   BEN3 is matte-oriented with three outputs. Mapping is one teacher per student head.
 - Two execution modes:
   1. **Cached targets** (default). Each teacher is run once over the dataset, outputs are stored at
-     512² per image, training reads the cache. No VRAM coupling and the busy 4090D is untouched.
+     512² per image, training reads the cache. No VRAM coupling and the busy training GPU is untouched.
   2. **Online joint step**. Feasible only one teacher at a time: the sibling's 35 M lite teacher
      already peaks near 2.0 GB, and a full `dino_v3_l` teacher at 1024² is several times larger,
      so two full teachers plus the student do not fit the 16 GB card. Alternate teachers per

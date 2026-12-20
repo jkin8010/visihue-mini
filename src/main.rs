@@ -91,6 +91,21 @@ enum Cmd {
         /// Loop count baked into the graph.
         #[arg(long)]
         loops: Option<usize>,
+        /// Enable the CNN SpatialPriorEncoder when exporting freshly initialised weights.
+        #[arg(long)]
+        spatial_prior: bool,
+        /// Enable half-head global-view mask_bias when exporting freshly initialised weights.
+        #[arg(long)]
+        half_head_bias: bool,
+        /// Enable semantic-dominant ConvSgg & bidirectional BoundaryRef when exporting fresh weights.
+        #[arg(long)]
+        clean_gate: bool,
+        /// Enable S/32 GAP + d=6 global context in AsppSqueeze when exporting fresh weights.
+        #[arg(long)]
+        global_context: bool,
+        /// Number of decoupled query slots per class when exporting fresh weights (0/1 = legacy).
+        #[arg(long, default_value_t = 0)]
+        slots_per_class: usize,
         /// Also write Burn's own outputs next to the graph, for scripts/check_onnx.py.
         #[arg(long)]
         check: bool,
@@ -177,9 +192,33 @@ struct TrainCli {
     /// Weight of ground-truth-gated image-edge supervision (0 disables).
     #[arg(long, default_value_t = 0.5)]
     edge_weight: f32,
+    /// Weight of pure-background ghost-suppression loss (0 disables).
+    #[arg(long, default_value_t = 0.0)]
+    bg_clean_weight: f32,
     /// Enable synchronized training data augmentation (horizontal flip, random crop, RGB jitter).
     #[arg(long)]
     augment: bool,
+    /// Stamp synthetic promotional banners/badges/text bars onto margins as background (`--augment`).
+    #[arg(long)]
+    poster_aug: bool,
+    /// Probability of pasting a resized secondary foreground object from the training split (requires `--augment`).
+    #[arg(long, default_value_t = 0.0)]
+    copypaste_prob: f32,
+    /// Attach the bottom-up CNN SpatialPriorEncoder with zero-init residual injection into S/8..S.
+    #[arg(long)]
+    spatial_prior: bool,
+    /// Apply mask-guided attention bias to only half the cross-attention heads (keeps half global).
+    #[arg(long)]
+    half_head_bias: bool,
+    /// Use semantic-dominant ConvSgg gating and bidirectional BoundaryRef modulation.
+    #[arg(long)]
+    clean_gate: bool,
+    /// Add GAP + d=6 global context branches to S/32 AsppSqueeze.
+    #[arg(long)]
+    global_context: bool,
+    /// Decoupled latent query slots per class in LoopedDecoder (0 or 1 = legacy single query).
+    #[arg(long, default_value_t = 0)]
+    slots_per_class: usize,
     #[arg(long, default_value_t = 1.0)]
     teacher_reliability: f32,
     #[arg(long, default_value_t = 50.0)]
@@ -225,6 +264,11 @@ fn run() -> Result<(), String> {
             let mut cfg = base_cfg(&cli.backbone, cli.size, cli.num_classes)?;
             cfg.unfreeze_blocks = cli.unfreeze_blocks;
             cfg.backbone_norm = !cli.no_backbone_norm;
+            cfg.spatial_prior = cli.spatial_prior;
+            cfg.half_head_bias = cli.half_head_bias;
+            cfg.clean_gate = cli.clean_gate;
+            cfg.global_context = cli.global_context;
+            cfg.slots_per_class = cli.slots_per_class;
             if cli.mask_grid == 0 {
                 return Err("--mask-grid must be greater than 0".to_string());
             }
@@ -249,6 +293,8 @@ fn run() -> Result<(), String> {
                 ("--boundary-gain", cli.boundary_gain, 100.0),
                 ("--backbone-lr-scale", cli.backbone_lr_scale, 1.0),
                 ("--edge-weight", cli.edge_weight, 100.0),
+                ("--bg-clean-weight", cli.bg_clean_weight, 100.0),
+                ("--copypaste-prob", cli.copypaste_prob, 1.0),
             ] {
                 if !(0.0..=max).contains(&value) {
                     return Err(format!("{name} must be in 0..={max}, got {value}"));
@@ -304,7 +350,10 @@ fn run() -> Result<(), String> {
                 boundary_gain: cli.boundary_gain,
                 backbone_lr_scale: cli.backbone_lr_scale,
                 edge_weight: cli.edge_weight,
+                bg_clean_weight: cli.bg_clean_weight,
                 augment: cli.augment,
+                poster_aug: cli.poster_aug,
+                copypaste_prob: cli.copypaste_prob,
             })
         }
         Cmd::Eval {
@@ -368,11 +417,29 @@ fn run() -> Result<(), String> {
             size,
             num_classes,
             loops,
+            spatial_prior,
+            half_head_bias,
+            clean_gate,
+            global_context,
+            slots_per_class,
             check,
         } => {
             #[cfg(not(feature = "onnx"))]
             {
-                let _ = (ckpt, out, backbone, size, num_classes, loops, check);
+                let _ = (
+                    ckpt,
+                    out,
+                    backbone,
+                    size,
+                    num_classes,
+                    loops,
+                    spatial_prior,
+                    half_head_bias,
+                    clean_gate,
+                    global_context,
+                    slots_per_class,
+                    check,
+                );
                 Err("onnx export needs --features onnx".to_string())
             }
             #[cfg(feature = "onnx")]
@@ -381,7 +448,12 @@ fn run() -> Result<(), String> {
                 let mut cfg = match &ckpt {
                     Some(dir) => train::cfg_from_dir(dir)?,
                     None => {
-                        let c = base_cfg(&backbone, size, num_classes)?;
+                        let mut c = base_cfg(&backbone, size, num_classes)?;
+                        c.spatial_prior = spatial_prior;
+                        c.half_head_bias = half_head_bias;
+                        c.clean_gate = clean_gate;
+                        c.global_context = global_context;
+                        c.slots_per_class = slots_per_class;
                         c.validate()?;
                         c
                     }

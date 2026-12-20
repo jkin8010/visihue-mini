@@ -13,8 +13,8 @@ use burn::tensor::{Device, activation};
 use crate::config::MiniConfig;
 use crate::data::PairDataset;
 use crate::loss::{
-    alpha_loss_weighted, boundary_edge_loss, boundary_weight, cascade_loss, distill_loss_gated,
-    fine_structure_weight, image_edge_map, multiscale_alpha_loss,
+    alpha_loss_weighted, bg_clean_loss, bg_clean_ref, boundary_edge_loss, boundary_weight,
+    cascade_loss, distill_loss_gated, fine_structure_weight, image_edge_map, multiscale_alpha_loss,
 };
 use crate::memory::ProtoBank;
 use crate::model::{ForwardOpts, VisiHueMini};
@@ -59,8 +59,14 @@ pub struct TrainArgs {
     pub backbone_lr_scale: f32,
     /// Weight of prediction-gated image-edge supervision (0 disables).
     pub edge_weight: f32,
+    /// Weight of pure-background ghost-suppression loss (0 disables).
+    pub bg_clean_weight: f32,
     /// Enable synchronized training data augmentation (flip, random crop, mild RGB jitter).
     pub augment: bool,
+    /// Enable synthetic poster-overlay negative augmentation when `--augment` is set.
+    pub poster_aug: bool,
+    /// Probability of pasting a resized secondary foreground object from the training split.
+    pub copypaste_prob: f32,
 }
 
 /// Metrics accumulated in a single forward pass over an evaluation split.
@@ -130,13 +136,21 @@ pub fn run(args: &TrainArgs) -> Result<(), String> {
                 args.distill_weight, args.band_weight, args.teacher_reliability, args.binary_mask,
             ),
             format!(
-                "unfreeze_blocks={} warmup_steps={} lr_min_factor={} backbone_lr_scale={} edge_weight={} augment={}",
+                "unfreeze_blocks={} warmup_steps={} lr_min_factor={} backbone_lr_scale={} edge_weight={} bg_clean_weight={} augment={} poster_aug={} copypaste_prob={} spatial_prior={} half_head_bias={} clean_gate={} global_context={} slots_per_class={}",
                 args.cfg.unfreeze_blocks,
                 args.warmup_steps,
                 args.lr_min_factor,
                 args.backbone_lr_scale,
                 args.edge_weight,
+                args.bg_clean_weight,
                 args.augment,
+                args.poster_aug,
+                args.copypaste_prob,
+                args.cfg.spatial_prior,
+                args.cfg.half_head_bias,
+                args.cfg.clean_gate,
+                args.cfg.global_context,
+                args.cfg.slots_per_class,
             ),
             format!(
                 "source_cap={} aux_sources={:?}",
@@ -167,10 +181,11 @@ pub fn run(args: &TrainArgs) -> Result<(), String> {
 
     let base = Device::default();
     let device = Device::autodiff(base.clone());
-    let dataset = PairDataset::scan(&args.data, cfg.img_size)?
+    let mut dataset = PairDataset::scan(&args.data, cfg.img_size)?
         .with_targets(args.mask_targets.clone(), args.alpha_targets.clone())
         .with_binary_mask(args.binary_mask)
-        .with_augment(args.augment);
+        .with_augment(args.augment)
+        .with_poster_aug(args.poster_aug);
     let (mask_dir, alpha_dir) = dataset.target_dirs();
     if mask_dir.is_some() || alpha_dir.is_some() {
         println!(
@@ -184,6 +199,12 @@ pub fn run(args: &TrainArgs) -> Result<(), String> {
     val_idx.retain(|&i| i < limit);
     if train_idx.is_empty() {
         return Err("training split is empty".into());
+    }
+    if (args.poster_aug || args.copypaste_prob > 0.0) && !args.augment {
+        return Err("--poster-aug and --copypaste-prob require --augment".to_string());
+    }
+    if args.copypaste_prob > 0.0 {
+        dataset = dataset.with_copypaste(args.copypaste_prob, train_idx.clone());
     }
     let val_every = if args.val_every > 0 && val_idx.is_empty() {
         println!(
@@ -281,10 +302,17 @@ pub fn run(args: &TrainArgs) -> Result<(), String> {
                 let edges = image_edge_map(batch_image);
                 boundary_edge_loss(&out.edge_logits, &alpha_target, &edges) * args.edge_weight
             });
+            let bg_clean_term = (args.bg_clean_weight > 0.0).then(|| {
+                let clean_ref = bg_clean_ref(alpha_target.clone(), batch.alpha_target.as_ref());
+                bg_clean_loss(out.alpha.clone(), clean_ref) * args.bg_clean_weight
+            });
 
             let mut loss = mask_loss.clone() + alpha_term.clone() + aux_alpha_term.clone();
             if let Some(et) = &edge_term {
                 loss = loss + et.clone();
+            }
+            if let Some(bg) = &bg_clean_term {
+                loss = loss + bg.clone();
             }
 
             let hard = Some(batch.alpha.clone());
@@ -327,9 +355,10 @@ pub fn run(args: &TrainArgs) -> Result<(), String> {
                 let alpha_part = alpha_term.into_scalar::<f32>();
                 let aux_part = aux_alpha_term.into_scalar::<f32>();
                 let edge_part = edge_term.map(|t| t.into_scalar::<f32>()).unwrap_or(0.0);
+                let bg_part = bg_clean_term.map(|t| t.into_scalar::<f32>()).unwrap_or(0.0);
                 let distill_part = distill_term.map(|t| t.into_scalar::<f32>()).unwrap_or(0.0);
                 return Err(format!(
-                    "loss {loss_value:.4} rejected at epoch {epoch} batch {}: mask {mask_part:.4} matte {alpha_part:.4} aux {aux_part:.4} edge {edge_part:.4} distill {distill_part:.4} (guard {})",
+                    "loss {loss_value:.4} rejected at epoch {epoch} batch {}: mask {mask_part:.4} matte {alpha_part:.4} aux {aux_part:.4} edge {edge_part:.4} bg {bg_part:.4} distill {distill_part:.4} (guard {})",
                     batches + 1,
                     args.loss_guard
                 ));
