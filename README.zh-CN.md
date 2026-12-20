@@ -63,15 +63,15 @@
 ![architecture](docs/architecture.png)
 
 输入 `[0, 1]` RGB 图像进入计算图后分为两路：
-1. **语义主路**：经图内 `ImageNetNorm`（`LVD-1689M`）送入 **DINOv3 ViT-B/16** 主干（1–8 层冻结、9–12 层以 `--backbone-lr-scale 0.05` 微调），同时输出最终 patch token 与 **4 个等距中间层特征**（ViT-S/B 取第 `3/6/9/12` 块，ViT-L 取第 `6/12/18/24` 块）；
-2. **高频细节旁路**：原始 `[0, 1]` RGB 绕过 `ImageNetNorm`，经冻结解析高频滤波器 `HighFreqFilter`（`RGB + RGB 高通 + 亮度 Sobel Gx/Gy`，共 8 通道）第 0 步即保留 1px 猫须、发丝与镂空边缘。
+1. **语义主路**：经图内 `ImageNetNorm`（`LVD-1689M`）送入 **DINOv3 ViT-B/16** 主干（Stage 1/2 冻结 1–4 层、微调 5–12 层，差分学习率 `--backbone-lr-scale 0.05`），同时输出最终 patch token 与 **4 个等距中间层特征**（ViT-S/B 取第 `3/6/9/12` 块，ViT-L 取第 `6/12/18/24` 块）；
+2. **高频细节 + 空间先验旁路**：原始 `[0, 1]` RGB 绕过 `ImageNetNorm`，经冻结解析高频滤波器 `HighFreqFilter`（`RGB + RGB 高通 + 亮度 Sobel Gx/Gy`，共 8 通道）和 4 级自底向上 **`SpatialPriorEncoder`**（`S → S/8`，零初始化残差注入），第 0 步即保留 1px 猫须、发丝与镂空边缘。
 
-**单个参数共享循环解码器**执行 4 步迭代（`loops = 4`，回边携带 `adaLN[t]` 步调制与基于上一步粗 mask 的注意力偏置 `bias[t-1]`），将前景查询 `fg_query (FiLM)` 送入 **6 尺度 BiRef 解码器**（`S/32 → S/16 → S/8 → S/4 → S/2 → S`，结合 `ASPP + FiLM`、无损 Space-to-Depth `pixel_unshuffle`、`S/4` 与 `S/2` 并行多空洞率 `d = 1, 2, 4`、全分辨率 `S` 空洞 `d = 2`、语义门控 `ConvSgg`、双分支 `groups = 1` Tensor Core 卷积块以及 `BoundaryRef` 全通道边界残差注意力）。导出图输出三个张量，且**输出分辨率绝不低于输入**：
-- `mask logits`（`[1, C, S, S]`，由 `S/4 mask_feat` 精修并上采样至 `S`），
+**单个参数共享循环解码器**执行 2 步迭代（`loops = 2`，每类 `4` 个解耦查询槽共 `8` 槽，回边携带 `adaLN[t]` 步调制与**半头**注意力先验 `half-head bias[t-1]`，后一半头永久保持无偏置全局视野），将前景查询 `fg_query (FiLM)` 送入 **6 尺度 BiRef 解码器**（`S/32 → S/16 → S/8 → S/4 → S/2 → S`，结合 `ASPP + GAP + FiLM`（`d = 1, 2, 4, 6`）、无损 Space-to-Depth `pixel_unshuffle` + `SpatialPrior`、`S/4` 与 `S/2` 并行多空洞率 `d = 1, 2, 4`、全分辨率 `S` 空洞 `d = 2` 以及 `CleanGate`：语义主导 `ConvSgg` + 双向 `BoundaryRef 2σ`）。导出图输出三个张量，且**输出分辨率绝不低于输入**：
+- `mask logits`（`[1, C, S, S]`，由 `S/4 mask_feat` 经多槽 softmax-max 聚合精修并上采样至 `S`），
 - `alpha matte`（`[1, 1, S, S]`，在 `S` 级原生解码输出全分辨率软透明度），
 - `class logits`（`[1, C, C]`）。
 
-显式画出逐步循环抽头（`0..3`）、5 尺度深度监督（`S/32..S/2`）与 4 尺度 GT 门控边缘监督（`S/16..S/2`）的另一视图见 [docs/architecture-alt.png](docs/architecture-alt.png)。
+显式画出逐步循环抽头（`0..1`）、5 尺度面积均值深度监督（`S/32..S`）、`bg_clean`、`BiRefNet-V2` 教师蒸馏与 4 尺度 GT 门控边缘监督（`S/16..S/2`）的另一视图见 [docs/architecture-alt.png](docs/architecture-alt.png)。
 
 ---
 
