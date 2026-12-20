@@ -13,8 +13,8 @@ use burn::tensor::{Device, activation};
 use crate::config::MiniConfig;
 use crate::data::PairDataset;
 use crate::loss::{
-    alpha_loss_weighted, bg_clean_loss, boundary_edge_loss, boundary_weight, cascade_loss,
-    distill_loss_gated, fine_structure_weight, image_edge_map, multiscale_alpha_loss,
+    alpha_loss_weighted, bg_clean_loss, bg_clean_ref, boundary_edge_loss, boundary_weight,
+    cascade_loss, distill_loss_gated, fine_structure_weight, image_edge_map, multiscale_alpha_loss,
 };
 use crate::memory::ProtoBank;
 use crate::model::{ForwardOpts, VisiHueMini};
@@ -300,7 +300,8 @@ pub fn run(args: &TrainArgs) -> Result<(), String> {
                 boundary_edge_loss(&out.edge_logits, &alpha_target, &edges) * args.edge_weight
             });
             let bg_clean_term = (args.bg_clean_weight > 0.0).then(|| {
-                bg_clean_loss(out.alpha.clone(), alpha_target.clone()) * args.bg_clean_weight
+                let clean_ref = bg_clean_ref(alpha_target.clone(), batch.alpha_target.as_ref());
+                bg_clean_loss(out.alpha.clone(), clean_ref) * args.bg_clean_weight
             });
 
             let mut loss = mask_loss.clone() + alpha_term.clone() + aux_alpha_term.clone();

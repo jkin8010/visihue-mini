@@ -436,6 +436,17 @@ pub fn bg_clean_loss(logits: Tensor<4>, target: Tensor<4>) -> Tensor<1> {
     num / den
 }
 
+/// Reference target for `bg_clean_loss`: when a soft teacher plane is supplied, take the pixelwise
+/// union `max(alpha_target, teacher)` so thin structures recovered by the teacher (e.g. 1px cat
+/// whiskers or fine hair strands omitted from polygon GT masks) are exempt from background
+/// suppression while pixels both GT and teacher mark `< 0.02` still receive full suppression.
+pub fn bg_clean_ref(alpha_target: Tensor<4>, teacher: Option<&Tensor<4>>) -> Tensor<4> {
+    match teacher {
+        Some(t) => alpha_target.detach().max_pair(t.clone().detach()),
+        None => alpha_target.detach(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -614,6 +625,43 @@ mod tests {
         assert!(
             l_ghost > l_clean + 0.02,
             "background ghost must increase loss: {l_ghost} vs {l_clean}"
+        );
+    }
+
+    #[test]
+    fn bg_clean_ref_protects_teacher_thin_structures() {
+        let device = Device::default();
+        // Polygon GT omits a 1px whisker at index 0; teacher predicts 0.6 there and 0.0 at index 1.
+        let hard = Tensor::<4>::from_data(
+            TensorData::new(vec![0.0f32, 0.0, 1.0, 1.0], [1, 1, 2, 2]),
+            &device,
+        );
+        let teacher = Tensor::<4>::from_data(
+            TensorData::new(vec![0.6f32, 0.0, 1.0, 1.0], [1, 1, 2, 2]),
+            &device,
+        );
+        let clean_ref = bg_clean_ref(hard, Some(&teacher));
+
+        // Predicting positive logit on the whisker (idx 0) with clean background (idx 1) must incur ~0 loss.
+        let z_whisker = Tensor::<4>::from_data(
+            TensorData::new(vec![4.0f32, -10.0, 5.0, 5.0], [1, 1, 2, 2]),
+            &device,
+        );
+        let l_whisker = bg_clean_loss(z_whisker, clean_ref.clone()).into_scalar::<f32>();
+        assert!(
+            l_whisker < 1e-3,
+            "teacher-detected whisker should not be penalized: {l_whisker}"
+        );
+
+        // Predicting positive logit on a shared background/overlay pixel (idx 1) must still be penalized.
+        let z_overlay = Tensor::<4>::from_data(
+            TensorData::new(vec![4.0f32, 2.0, 5.0, 5.0], [1, 1, 2, 2]),
+            &device,
+        );
+        let l_overlay = bg_clean_loss(z_overlay, clean_ref).into_scalar::<f32>();
+        assert!(
+            l_overlay > 1.0,
+            "shared background/overlay ghost must still be penalized: {l_overlay}"
         );
     }
 
