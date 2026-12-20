@@ -84,6 +84,7 @@ W8A32 (`104.0 MB`, drift `4.3e-4`) variants also pass G6.
 | 0.1.1 | 2026-12-15 | `55e9e4c` | full | G0-G5 pass, G6 skipped (gate env not set), onnx parity rel ≤ 2.056e-06, 22 unit + 5 smoke tests (onnx: 23 + 5) | `acceptance-0.1.1-20261215T103210.md`, attached to the release |
 | 0.1.2 | 2026-12-15 | `bf9bf01` | full | G0-G5 pass, G6 skipped (gate env not set), onnx parity rel ≤ 2.710e-06, 22 unit + 5 smoke tests (onnx: 23 + 5) | `acceptance-0.1.2-20261215T183237.md`, attached to the release |
 | 0.1.3 | 2026-12-15 | `ff601a3` | full | G0-G5 pass, G6 skipped (gate env not set), onnx parity rel ≤ 3.193e-06, 22 unit + 5 smoke tests (onnx: 23 + 5) | `acceptance-0.1.3-20261215T192604.md`, attached to the release |
+| 0.2.0 | 2026-12-20 | `9464f42` | full | G0-G5 pass (local), G6 pass on shipped `1024²` ONNX (`thin 0.5095`, `holes 254/321 = 0.7913`, `core 0.9861`, `soft 0.0227`), onnx parity rel ≤ 2.265e-06 (`1024²` ≤ 5.216e-06), 30 unit + 7 smoke tests (onnx: 31 + 7), `ocr review` 0 critical/high | `acceptance-0.2.0-20261220T235501.md` |
 
 Fill one row per released version, with the report file name.
 
