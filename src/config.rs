@@ -78,6 +78,25 @@ pub struct MiniConfig {
     /// before entering the ViT backbone. Defaults to false for legacy configs; new configs set true.
     #[serde(default)]
     pub backbone_norm: bool,
+    /// Attach the bottom-up hierarchical CNN SpatialPriorEncoder (S -> S/2 -> S/4 -> S/8) with
+    /// zero-initialized residual injection into the BiRef detail branches.
+    #[serde(default)]
+    pub spatial_prior: bool,
+    /// Apply mask-guided attention bias to only the first half of LoopedDecoder cross-attention
+    /// heads, keeping the remaining heads permanently global to prevent iterative thin-line erasure.
+    #[serde(default)]
+    pub half_head_bias: bool,
+    /// Use semantic-dominant ConvSgg gating (removes +1.0 open bias) and bidirectional BoundaryRef
+    /// modulation (`2 * sigmoid`) to suppress high-contrast background edge ghosts.
+    #[serde(default)]
+    pub clean_gate: bool,
+    /// Extend S/32 AsppSqueeze with a d=6 dilated branch and a Global Average Pooling context branch.
+    #[serde(default)]
+    pub global_context: bool,
+    /// Number of decoupled latent query slots per class in LoopedDecoder (0 or 1 keeps legacy
+    /// single-query-per-class behavior; e.g. 4 gives 8 queries for binary matting).
+    #[serde(default)]
+    pub slots_per_class: usize,
 }
 
 impl MiniConfig {
@@ -98,7 +117,22 @@ impl MiniConfig {
             adaptive: AdaptiveConfig::default(),
             unfreeze_blocks: 0,
             backbone_norm: true,
+            spatial_prior: false,
+            half_head_bias: false,
+            clean_gate: false,
+            global_context: false,
+            slots_per_class: 0,
         }
+    }
+
+    /// Effective query slots per class (`>= 1`).
+    pub fn effective_slots_per_class(&self) -> usize {
+        self.slots_per_class.max(1)
+    }
+
+    /// Total latent queries in `query_bank` (`num_classes * effective_slots_per_class()`).
+    pub fn total_queries(&self) -> usize {
+        self.num_classes * self.effective_slots_per_class()
     }
 
     pub fn patch_grid(&self) -> usize {

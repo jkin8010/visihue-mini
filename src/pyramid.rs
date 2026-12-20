@@ -36,6 +36,27 @@ fn conv2d_dilated(
         .init(device)
 }
 
+fn conv2d_stride(
+    in_ch: usize,
+    out_ch: usize,
+    k: usize,
+    stride: usize,
+    pad: usize,
+    device: &Device,
+) -> Conv2d {
+    Conv2dConfig::new([in_ch, out_ch], [k, k])
+        .with_stride([stride, stride])
+        .with_padding(PaddingConfig2d::Explicit(pad, pad, pad, pad))
+        .init(device)
+}
+
+fn conv2d_zero(in_ch: usize, out_ch: usize, device: &Device) -> Conv2d {
+    Conv2dConfig::new([in_ch, out_ch], [1, 1])
+        .with_bias(false)
+        .with_initializer(Initializer::Zeros)
+        .init(device)
+}
+
 /// Channels-last LayerNorm over `[B, C, H, W]`.
 #[derive(Module, Debug)]
 pub struct LayerNorm2d {
@@ -98,15 +119,18 @@ pub fn pixel_unshuffle(x: Tensor<4>, factor: usize) -> Tensor<4> {
 }
 
 /// Multi-dilation ASPP squeeze at S/32 plus FiLM conditioning from the looped foreground query.
+/// When `global_context` is enabled, adds a `d=6` branch and a Global Average Pooling branch so
+/// every S/32 cell sees full-image foreground/background context.
 #[derive(Module, Debug)]
 struct AsppSqueeze {
     branches: Vec<ConvNormAct>,
+    gap: Option<ConvNormAct>,
     fuse: ConvNormAct,
     query_film: Linear,
 }
 
 impl AsppSqueeze {
-    fn new(channels: usize, d_model: usize, device: &Device) -> Self {
+    fn new(channels: usize, d_model: usize, global_context: bool, device: &Device) -> Self {
         let br = channels / 4;
         let dilated = |d: usize| {
             let c = Conv2dConfig::new([channels, br], [3, 3])
@@ -115,13 +139,22 @@ impl AsppSqueeze {
                 .init(device);
             ConvNormAct::new(c, br, device)
         };
+        let mut branches = vec![
+            ConvNormAct::k1(channels, br, device),
+            dilated(2),
+            dilated(4),
+        ];
+        let gap = if global_context {
+            branches.push(dilated(6));
+            Some(ConvNormAct::k1(channels, br, device))
+        } else {
+            None
+        };
+        let total_br = branches.len() + usize::from(gap.is_some());
         Self {
-            branches: vec![
-                ConvNormAct::k1(channels, br, device),
-                dilated(2),
-                dilated(4),
-            ],
-            fuse: ConvNormAct::k1(br * 3, channels, device),
+            branches,
+            gap,
+            fuse: ConvNormAct::k1(br * total_br, channels, device),
             query_film: LinearConfig::new(d_model, channels * 2)
                 .with_initializer(Initializer::Normal {
                     mean: 0.0,
@@ -132,12 +165,18 @@ impl AsppSqueeze {
     }
 
     fn forward(&self, x: Tensor<4>, fg_query: Tensor<2>) -> Tensor<4> {
-        let [b, c, _, _] = x.dims();
-        let outs: Vec<Tensor<4>> = self
+        let [b, c, h, w] = x.dims();
+        let mut outs: Vec<Tensor<4>> = self
             .branches
             .iter()
             .map(|br| br.forward(x.clone()))
             .collect();
+        if let Some(gap) = &self.gap {
+            let pooled = x.clone().mean_dim(2).mean_dim(3);
+            let g = gap.forward(pooled);
+            let g_ch = g.dims()[1];
+            outs.push(g.expand([b, g_ch, h, w]));
+        }
         let x = x + self.fuse.forward(Tensor::cat(outs, 1));
         let film = self.query_film.forward(fg_query);
         let gamma = film.clone().narrow(1, 0, c).reshape([b, c, 1, 1]);
@@ -291,6 +330,103 @@ impl MultiScaleDetailBlock {
     }
 }
 
+/// Residual 3x3 block for the bottom-up CNN spatial prior encoder (`groups == 1`).
+#[derive(Module, Debug)]
+struct SpatialResBlock {
+    conv1: ConvNormAct,
+    conv2: Conv2d,
+    ln2: LayerNorm2d,
+}
+
+impl SpatialResBlock {
+    fn new(ch: usize, dilation: usize, device: &Device) -> Self {
+        Self {
+            conv1: ConvNormAct::new(
+                conv2d_dilated(ch, ch, 3, dilation, dilation, device),
+                ch,
+                device,
+            ),
+            conv2: conv2d_dilated(ch, ch, 3, dilation, dilation, device),
+            ln2: LayerNorm2d::new(ch, device),
+        }
+    }
+
+    fn forward(&self, x: Tensor<4>) -> Tensor<4> {
+        let h = self
+            .ln2
+            .forward(self.conv2.forward(self.conv1.forward(x.clone())));
+        activation::gelu(h + x)
+    }
+}
+
+/// Bottom-up hierarchical CNN Spatial Prior Encoder (`S -> S/2 -> S/4 -> S/8`, ~0.33M params).
+///
+/// Builds genuine multi-layer spatial features from `[RGB, HighFreq]` (8ch) to complement ViT's
+/// single-scale `S/16` patch tokens on 1px lineart, thin typography, and fine openwork. Each
+/// scale is injected into the BiRef detail branches through a zero-initialized `1x1` projection so
+/// warm-starting from an existing checkpoint preserves exact step-0 behaviour.
+#[derive(Module, Debug)]
+struct SpatialPriorEncoder {
+    stem: ConvNormAct,
+    res_s1: SpatialResBlock,
+    down_s2: ConvNormAct,
+    res_s2a: SpatialResBlock,
+    res_s2b: SpatialResBlock,
+    down_s4: ConvNormAct,
+    res_s4a: SpatialResBlock,
+    res_s4b: SpatialResBlock,
+    down_s8: ConvNormAct,
+    res_s8a: SpatialResBlock,
+    res_s8b: SpatialResBlock,
+    inj_s1: Conv2d,
+    inj_s2: Conv2d,
+    inj_s4: Conv2d,
+    inj_s8: Conv2d,
+}
+
+impl SpatialPriorEncoder {
+    fn new(cr_full: usize, c_s2: usize, cr_s4: usize, cr_s8: usize, device: &Device) -> Self {
+        let (c1, c2, c4, c8) = (16, 32, 48, 64);
+        Self {
+            stem: ConvNormAct::k3(HighFreqFilter::OUT_CH, c1, device),
+            res_s1: SpatialResBlock::new(c1, 1, device),
+            down_s2: ConvNormAct::new(conv2d_stride(c1, c2, 3, 2, 1, device), c2, device),
+            res_s2a: SpatialResBlock::new(c2, 1, device),
+            res_s2b: SpatialResBlock::new(c2, 2, device),
+            down_s4: ConvNormAct::new(conv2d_stride(c2, c4, 3, 2, 1, device), c4, device),
+            res_s4a: SpatialResBlock::new(c4, 1, device),
+            res_s4b: SpatialResBlock::new(c4, 2, device),
+            down_s8: ConvNormAct::new(conv2d_stride(c4, c8, 3, 2, 1, device), c8, device),
+            res_s8a: SpatialResBlock::new(c8, 1, device),
+            res_s8b: SpatialResBlock::new(c8, 2, device),
+            inj_s1: conv2d_zero(c1, cr_full, device),
+            inj_s2: conv2d_zero(c2, c_s2, device),
+            inj_s4: conv2d_zero(c4, cr_s4, device),
+            inj_s8: conv2d_zero(c8, cr_s8, device),
+        }
+    }
+
+    /// Returns zero-init projected residual detail maps `(sp_s8, sp_s4, sp_s2, sp_s1)`.
+    fn forward(&self, rgb_hf: Tensor<4>) -> (Tensor<4>, Tensor<4>, Tensor<4>, Tensor<4>) {
+        let f1 = self.res_s1.forward(self.stem.forward(rgb_hf));
+        let f2 = self
+            .res_s2b
+            .forward(self.res_s2a.forward(self.down_s2.forward(f1.clone())));
+        let f4 = self
+            .res_s4b
+            .forward(self.res_s4a.forward(self.down_s4.forward(f2.clone())));
+        let f8 = self
+            .res_s8b
+            .forward(self.res_s8a.forward(self.down_s8.forward(f4.clone())));
+        (
+            self.inj_s8.forward(f8),
+            self.inj_s4.forward(f4),
+            self.inj_s2.forward(f2),
+            self.inj_s1.forward(f1),
+        )
+    }
+}
+
 /// Full-resolution (S x S) detail extractor over `[RGB, HighFreq]` with dilated context (`d=2`).
 #[derive(Module, Debug)]
 struct FullResDetailBlock {
@@ -342,14 +478,28 @@ impl ConvSgg {
         }
     }
 
-    fn forward(&self, sem: Tensor<4>, detail: Tensor<4>, fg_prob: Tensor<4>) -> Tensor<4> {
+    fn forward(
+        &self,
+        sem: Tensor<4>,
+        detail: Tensor<4>,
+        fg_prob: Tensor<4>,
+        clean_gate: bool,
+    ) -> Tensor<4> {
         let s = self
             .sem_ln
             .forward(self.sem_proj.forward(Tensor::cat(vec![sem, fg_prob], 1)));
         let d = self.det_ln.forward(self.det_proj.forward(detail.clone()));
-        let u = activation::gelu(s + d);
-        // Biased open (+1.0 -> sigmoid ≈ 0.73) at init so detail gradients flow from step 0.
-        let logits = self.gate_pw.forward(u.clone()) + self.gate_dw.forward(u) + 1.0;
+        let logits = if clean_gate {
+            // Semantic-dominant gate: suppress high-contrast background edges before detail
+            // features can override semantic silence, and remove the +1.0 always-open bias.
+            let sem_gate = activation::sigmoid(s.clone());
+            let u = activation::gelu(s + d * sem_gate);
+            self.gate_pw.forward(u.clone()) + self.gate_dw.forward(u)
+        } else {
+            let u = activation::gelu(s + d);
+            // Biased open (+1.0 -> sigmoid ≈ 0.73) at init so detail gradients flow from step 0.
+            self.gate_pw.forward(u.clone()) + self.gate_dw.forward(u) + 1.0
+        };
         detail * activation::sigmoid(logits)
     }
 }
@@ -440,12 +590,19 @@ impl BoundaryRef {
         }
     }
 
-    fn forward(&self, y: Tensor<4>) -> (Tensor<4>, Tensor<4>) {
+    fn forward(&self, y: Tensor<4>, clean_gate: bool) -> (Tensor<4>, Tensor<4>) {
         let h = self.spatial.forward(self.pw.forward(y.clone()));
         let edge_logit = self.edge_head.forward(h.clone());
         let edge_prob = activation::sigmoid(edge_logit.clone());
         let attn = activation::sigmoid(self.attn_head.forward(Tensor::cat(vec![h, edge_prob], 1)));
-        (y * (attn + 1.0), edge_logit)
+        // When `clean_gate` is enabled, `2 * sigmoid(attn)` spans (0, 2) centered at 1.0 so the
+        // boundary head can both amplify true contours and attenuate false background edge ghosts.
+        let modulated = if clean_gate {
+            y * attn.mul_scalar(2.0)
+        } else {
+            y * (attn + 1.0)
+        };
+        (modulated, edge_logit)
     }
 }
 
@@ -483,13 +640,18 @@ impl PyramidStage {
         sem: Tensor<4>,
         image: Tensor<4>,
         fg_prob: Tensor<4>,
+        extra_detail: Option<Tensor<4>>,
+        clean_gate: bool,
     ) -> (Tensor<4>, Tensor<4>, Option<Tensor<4>>) {
-        let detail = self.ir.forward(image);
-        let gated = self.sgg.forward(sem.clone(), detail, fg_prob);
+        let mut detail = self.ir.forward(image);
+        if let Some(extra) = extra_detail {
+            detail = detail + extra;
+        }
+        let gated = self.sgg.forward(sem.clone(), detail, fg_prob, clean_gate);
         let y = self.db.forward(Tensor::cat(vec![sem, gated], 1));
         let (y, edge) = match &self.boundary {
             Some(or) => {
-                let (yr, e) = or.forward(y);
+                let (yr, e) = or.forward(y, clean_gate);
                 (yr, Some(e))
             }
             None => (y, None),
@@ -532,11 +694,16 @@ impl FinePyramidStage {
         sem: Tensor<4>,
         rgb_hf: Tensor<4>,
         fg_prob: Tensor<4>,
+        extra_detail: Option<Tensor<4>>,
+        clean_gate: bool,
     ) -> (Tensor<4>, Tensor<4>, Tensor<4>) {
-        let detail = self.detail.forward(rgb_hf);
-        let gated = self.sgg.forward(sem.clone(), detail, fg_prob);
+        let mut detail = self.detail.forward(rgb_hf);
+        if let Some(extra) = extra_detail {
+            detail = detail + extra;
+        }
+        let gated = self.sgg.forward(sem.clone(), detail, fg_prob, clean_gate);
         let y = self.db.forward(Tensor::cat(vec![sem, gated], 1));
-        let (y, edge) = self.boundary.forward(y);
+        let (y, edge) = self.boundary.forward(y, clean_gate);
         let aux = self.aux.forward(y.clone());
         (y, aux, edge)
     }
@@ -575,6 +742,7 @@ impl HighResStage {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn forward(
         &self,
         prev_sem: Tensor<4>,
@@ -582,18 +750,23 @@ impl HighResStage {
         fg_prob: Tensor<4>,
         h2: usize,
         w2: usize,
+        extra_detail: Option<Tensor<4>>,
+        clean_gate: bool,
     ) -> (Tensor<4>, Tensor<4>, Tensor<4>) {
         let sem = upsample(self.sem_proj.forward(prev_sem), h2, w2);
-        let detail = self.detail.forward(rgb_hf);
+        let mut detail = self.detail.forward(rgb_hf);
+        if let Some(extra) = extra_detail {
+            detail = detail + extra;
+        }
         let gated = self
             .sgg
-            .forward(sem.clone(), detail, upsample(fg_prob, h2, w2));
+            .forward(sem.clone(), detail, upsample(fg_prob, h2, w2), clean_gate);
         let cat = Tensor::cat(vec![sem, gated], 1);
         let h = self
             .fuse2_ln
             .forward(self.fuse2.forward(self.fuse1.forward(cat.clone())));
         let y = activation::gelu(h + self.skip_ln.forward(self.skip.forward(cat)));
-        let (y, edge) = self.boundary.forward(y);
+        let (y, edge) = self.boundary.forward(y, clean_gate);
         let aux = self.aux.forward(y.clone());
         (y, aux, edge)
     }
@@ -613,6 +786,8 @@ pub struct PyramidOutput {
 pub struct MultiScaleBiRefDecoder {
     /// Analytical RGB high-pass + Sobel Gx/Gy extractor shared by S/4, S/2, and S stages.
     hf_filter: HighFreqFilter,
+    /// Optional bottom-up hierarchical CNN spatial prior encoder (S -> S/2 -> S/4 -> S/8).
+    spatial_prior: Option<SpatialPriorEncoder>,
     /// Four 1x1 neck projections ordered shallow -> deep (S/4, S/8, S/16, S/32).
     necks: Vec<ConvNormAct>,
     squeeze: AsppSqueeze,
@@ -633,15 +808,36 @@ pub struct MultiScaleBiRefDecoder {
 
 impl MultiScaleBiRefDecoder {
     pub fn new(d_model: usize, feat_dim: usize, device: &Device) -> Self {
+        Self::with_options(d_model, feat_dim, false, false, device)
+    }
+
+    pub fn with_spatial_prior(
+        d_model: usize,
+        feat_dim: usize,
+        use_spatial_prior: bool,
+        device: &Device,
+    ) -> Self {
+        Self::with_options(d_model, feat_dim, use_spatial_prior, false, device)
+    }
+
+    pub fn with_options(
+        d_model: usize,
+        feat_dim: usize,
+        use_spatial_prior: bool,
+        global_context: bool,
+        device: &Device,
+    ) -> Self {
         let (c0, c1, c2, c3, c_s2) = (256, 192, 128, 64, 32);
         let (cr, cr_s4, cr_full, mid) = (32, 48, 16, 64);
         Self {
             hf_filter: HighFreqFilter::new(device),
+            spatial_prior: use_spatial_prior
+                .then(|| SpatialPriorEncoder::new(cr_full, c_s2, cr_s4, cr, device)),
             necks: [c3, c2, c1, c0]
                 .into_iter()
                 .map(|c| ConvNormAct::k1(d_model, c, device))
                 .collect(),
-            squeeze: AsppSqueeze::new(c0, d_model, device),
+            squeeze: AsppSqueeze::new(c0, d_model, global_context, device),
             stages: vec![
                 PyramidStage::new(32, c0, c1, cr, mid, false, device),
                 PyramidStage::new(16, c1, c2, cr, mid, true, device),
@@ -658,6 +854,7 @@ impl MultiScaleBiRefDecoder {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn forward(
         &self,
         image: Tensor<4>,
@@ -665,6 +862,7 @@ impl MultiScaleBiRefDecoder {
         grid: usize,
         fg_query: Tensor<2>,
         coarse_fg_prob: Tensor<4>,
+        clean_gate: bool,
     ) -> PyramidOutput {
         let [b, _, h, w] = image.dims();
         // Neck projections ordered coarse -> fine: [S/32, S/16, S/8, S/4].
@@ -682,6 +880,16 @@ impl MultiScaleBiRefDecoder {
             .collect();
         pyramid_feats.reverse();
 
+        // Compute `[RGB, HighFreq]` (8ch) once at full resolution for spatial prior and S/4..S stages.
+        let rgb_hf = self.hf_filter.forward(image.clone());
+        let (mut sp_s8, sp_s4, sp_s2, sp_s1) = match &self.spatial_prior {
+            Some(sp) => {
+                let (s8, s4, s2, s1) = sp.forward(rgb_hf.clone());
+                (Some(s8), Some(s4), Some(s2), Some(s1))
+            }
+            None => (None, None, None, None),
+        };
+
         let stage_divs = [32usize, 16, 8];
         let mut aux_alphas = Vec::with_capacity(5);
         let mut edge_logits = Vec::with_capacity(4);
@@ -696,7 +904,14 @@ impl MultiScaleBiRefDecoder {
                 None => self.squeeze.forward(neck_f, fg_query.clone()),
                 Some(y) => upsample(y, sh, sw) + neck_f,
             };
-            let (y, aux, edge) = stage.forward(sem, image.clone(), upsample(guide, sh, sw));
+            let extra = if div == 8 { sp_s8.take() } else { None };
+            let (y, aux, edge) = stage.forward(
+                sem,
+                image.clone(),
+                upsample(guide, sh, sw),
+                extra,
+                clean_gate,
+            );
             guide = activation::sigmoid(aux.clone());
             aux_alphas.push(aux);
             if let Some(e) = edge {
@@ -705,15 +920,16 @@ impl MultiScaleBiRefDecoder {
             prev_y = Some(y);
         }
 
-        // Compute `[RGB, HighFreq]` (8ch) once at full resolution for S/4, S/2, and S stages.
-        let rgb_hf = self.hf_filter.forward(image);
-
         // S/4 (256² at 1024²) with high-frequency multi-dilation branch
         let (h4, w4) = (h / 4, w / 4);
         let sem_s4 = upsample(prev_y.expect("3 coarse stages"), h4, w4) + pyramid_feats[3].clone();
-        let (y_s4, aux_s4, edge_s4) =
-            self.stage_s4
-                .forward(sem_s4, rgb_hf.clone(), upsample(guide, h4, w4));
+        let (y_s4, aux_s4, edge_s4) = self.stage_s4.forward(
+            sem_s4,
+            rgb_hf.clone(),
+            upsample(guide, h4, w4),
+            sp_s4,
+            clean_gate,
+        );
         guide = activation::sigmoid(aux_s4.clone());
         aux_alphas.push(aux_s4);
         edge_logits.push(edge_s4);
@@ -723,15 +939,20 @@ impl MultiScaleBiRefDecoder {
         // S/2 (512² at 1024²) high-frequency bridge stage
         let (y_s2, aux_s2, edge_s2) =
             self.stage_s2
-                .forward(y_s4, rgb_hf.clone(), guide, h / 2, w / 2);
+                .forward(y_s4, rgb_hf.clone(), guide, h / 2, w / 2, sp_s2, clean_gate);
         guide = activation::sigmoid(aux_s2.clone());
         aux_alphas.push(aux_s2);
         edge_logits.push(edge_s2);
 
         // Full resolution S x S (1024²)
         let d4_sem = upsample(self.s4_sem.forward(y_s2), h, w);
-        let r4 = self.ir4.forward(rgb_hf);
-        let g4 = self.sgg4.forward(d4_sem.clone(), r4, upsample(guide, h, w));
+        let mut r4 = self.ir4.forward(rgb_hf);
+        if let Some(extra) = sp_s1 {
+            r4 = r4 + extra;
+        }
+        let g4 = self
+            .sgg4
+            .forward(d4_sem.clone(), r4, upsample(guide, h, w), clean_gate);
         let x4 = self.s4_fuse.forward(Tensor::cat(vec![d4_sem, g4], 1));
         let alpha = self.out_head.forward(x4);
 
@@ -809,6 +1030,61 @@ mod tests {
                 (v - 0.75).abs() < 1e-4,
                 "high-pass ch {ch} on 1px line = {v}"
             );
+        }
+    }
+
+    #[test]
+    fn spatial_prior_encoder_is_exact_zero_at_init_and_matches_pyramid_shapes() {
+        let device = Device::default();
+        let sp = SpatialPriorEncoder::new(16, 32, 48, 32, &device);
+        let x = Tensor::<4>::from_data(
+            TensorData::new(
+                (0..8 * 32 * 32)
+                    .map(|i| ((i * 19) % 97) as f32 / 97.0)
+                    .collect(),
+                [1, 8, 32, 32],
+            ),
+            &device,
+        );
+        let (s8, s4, s2, s1) = sp.forward(x);
+        assert_eq!(s8.dims(), [1, 32, 4, 4]);
+        assert_eq!(s4.dims(), [1, 48, 8, 8]);
+        assert_eq!(s2.dims(), [1, 32, 16, 16]);
+        assert_eq!(s1.dims(), [1, 16, 32, 32]);
+        for (name, t) in [("s8", s8), ("s4", s4), ("s2", s2), ("s1", s1)] {
+            let max_abs = t.abs().max().into_scalar::<f32>();
+            assert!(
+                max_abs < 1e-7,
+                "zero-init injection {name} should be 0 at step 0, got {max_abs}"
+            );
+        }
+    }
+
+    #[test]
+    fn biref_decoder_forward_with_spatial_prior_clean_gate_and_global_context() {
+        let device = Device::default();
+        let (d_model, feat_dim, side, grid) = (32, 16, 64, 4);
+        let dec = MultiScaleBiRefDecoder::with_options(d_model, feat_dim, true, true, &device);
+        let image = Tensor::<4>::ones([1, 3, side, side], &device).mul_scalar(0.5);
+        let layers: [Tensor<3>; 4] = std::array::from_fn(|_| {
+            Tensor::<3>::ones([1, grid * grid, d_model], &device).mul_scalar(0.1)
+        });
+        let fg_query = Tensor::<2>::ones([1, d_model], &device).mul_scalar(0.2);
+        let coarse_fg = Tensor::<4>::ones([1, 1, grid, grid], &device).mul_scalar(0.5);
+
+        for clean_gate in [false, true] {
+            let out = dec.forward(
+                image.clone(),
+                &layers,
+                grid,
+                fg_query.clone(),
+                coarse_fg.clone(),
+                clean_gate,
+            );
+            assert_eq!(out.alpha.dims(), [1, 1, side, side]);
+            assert_eq!(out.mask_feat.dims(), [1, feat_dim, side / 4, side / 4]);
+            assert_eq!(out.aux_alphas.len(), 5);
+            assert_eq!(out.edge_logits.len(), 4);
         }
     }
 }

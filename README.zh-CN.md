@@ -1,43 +1,60 @@
-# visihue-mini（`v0.1.0`）
+# visihue-mini（`v0.2.0`）
 
 [English](README.md) | 简体中文
 
-**基于 [Burn](https://github.com/tracel-ai/burn) 的纯 Rust 高频 `1024 × 1024` 图像抠图（Matting）与高精度前景分割模型**：结合图内 ImageNet 归一化的 **DINOv3 ViT** 主干、**参数共享 4 步循环 Cross-Attention 解码器**与 **6 尺度高频空洞 BiRef 解码器**（`S/32 → S/16 → S/8 → S/4 → S/2 → S`）。推理端导出为独立 **ONNX** 计算图（支持 `FP32`、`FP16 W16A32` 与 `逐通道 INT8 W8A32`），由 **ONNX Runtime** 零依赖跨平台执行。
+**基于 [Burn](https://github.com/tracel-ai/burn) 的纯 Rust 高频 `1024 × 1024` 图像抠图（Matting）与高精度前景分割模型**：结合图内 ImageNet 归一化的 **DINOv3 ViT-B/16** 主干、**多槽参数共享 2 步循环 Cross-Attention 解码器**（半头全局视野 `half_head_bias` + 每类 4 槽解耦查询）、自底向上 **`SpatialPriorEncoder`** 与**干净门控 6 尺度高频空洞 BiRef 解码器**（`S/32 → S/16 → S/8 → S/4 → S/2 → S`）。推理端导出为独立 **ONNX** 计算图（支持 `FP32`、`FP16 W16A32` 与 `逐通道 INT8 W8A32`），由 **ONNX Runtime** 零依赖跨平台执行。
 
 [![Hugging Face Models](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Models-FFD21E.svg)](https://huggingface.co/jkin8010/visihue-mini)
 [![Hugging Face Spaces](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Spaces-FFD21E.svg)](https://huggingface.co/spaces/jkin8010/visihue-mini)
 [![ModelScope Models](https://img.shields.io/badge/ModelScope-%E6%A8%A1%E5%9E%8B%E5%BA%93-624AFF.svg)](https://modelscope.cn/models/jkin8010/visihue-mini)
 [![ModelScope Studios](https://img.shields.io/badge/ModelScope-%E5%88%9B%E7%A9%BA%E9%97%B4-624AFF.svg)](https://modelscope.cn/studios/jkin8010/visihue-mini)
 [![License: Apache-2.0](https://img.shields.io/badge/code%20license-Apache--2.0-blue.svg)](LICENSE)
-![Version: 0.1.0](https://img.shields.io/badge/release-v0.1.0-0F6B62.svg)
+![Version: 0.2.0](https://img.shields.io/badge/release-v0.2.0-0F6B62.svg)
 ![Runtime: ONNX Runtime](https://img.shields.io/badge/inference-ONNX%20Runtime-52606D.svg)
 
-> **发布说明（`v0.1.0`）**：本项目 `v0.1.0` 率先在 [Hugging Face](https://huggingface.co/jkin8010/visihue-mini)（[Space 在线演示](https://huggingface.co/spaces/jkin8010/visihue-mini)）与 [ModelScope 魔搭社区](https://modelscope.cn/models/jkin8010/visihue-mini)（[创空间在线演示](https://modelscope.cn/studios/jkin8010/visihue-mini)）发布生产级 **ONNX 模型权重**（`model.onnx`、`model_fp16.onnx`、`model_int8_w8a32.onnx`，模型卡见 [docs/MODEL_CARD.md](docs/MODEL_CARD.md)）及交互演示代码（[examples/hf_space/](examples/hf_space/)）；GitHub 上的 Rust/Burn 训练源码将在后续继续迭代几个版本后再正式公开。
+> **发布说明（`v0.2.0`）**：本项目 `v0.2.0` 在 [Hugging Face](https://huggingface.co/jkin8010/visihue-mini)（[Space 在线演示](https://huggingface.co/spaces/jkin8010/visihue-mini)）与 [ModelScope 魔搭社区](https://modelscope.cn/models/jkin8010/visihue-mini)（[创空间在线演示](https://modelscope.cn/studios/jkin8010/visihue-mini)）发布生产级 **ONNX 模型权重**（`model.onnx`、`model_fp16.onnx`、`model_int8_w8a32.onnx`，模型卡见 [docs/MODEL_CARD.zh-CN.md](docs/MODEL_CARD.zh-CN.md)）及交互演示代码（[examples/hf_space/](examples/hf_space/)）；GitHub 上的 Rust/Burn 训练源码将在后续继续迭代几个版本后再正式公开。
 
 ---
 
-## 核心指标、权重体积与对比（`v0.1.0`）
+## 核心指标、权重体积与对比（`v0.2.0`）
 
 ### 1. 公开高分辨率基准、参数量与推理速度对比（`1024 × 1024`）
 
-| 模型 | 参数量 | ONNX 权重体积 | RTX 4080S CUDA | Apple Silicon CPU | HRSOD-400 `S_m` ↑ | HRSOD-400 `maxF` ↑ | HRSOD-400 `fgIoU` ↑ | HRSOD-400 `MAE` ↓ | DIS5K-VD (470) `S_m` ↑ | DIS5K-VD `maxF` ↑ | DIS5K-VD `MAE` ↓ |
+| 模型 | 参数量 | ONNX 权重体积 | RTX 4080S CUDA | HRSOD-400 `S_m` ↑ | HRSOD-400 `maxF` ↑ | HRSOD-400 `fgIoU` ↑ | HRSOD-400 `MAE` ↓ | DIS5K-VD (470) `S_m` ↑ | DIS5K-VD `maxF` ↑ | DIS5K-VD `fgIoU` ↑ | DIS5K-VD `MAE` ↓ |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **visihue-mini v0.1.0 (FP32)** | **97.62 M** | 390.8 MB | **126.3 ms** | 4.93 s | **0.9545** *(0.9552\*)* | **0.9583** | **0.9282** *(0.9291\*)* | **0.0173** *(0.0167\*)* | **0.8971** *(0.8985\*)* | **0.9036** *(0.9042\*)* | **0.0386** *(0.0377\*)* |
-| **visihue-mini v0.1.0 (FP16 W16A32)** | **97.62 M** | **195.8 MB** (-50%) | **126.3 ms** | 4.96 s | **0.9545** | **0.9583** | **0.9282** | **0.0173** | **0.8971** | **0.9036** | **0.0386** |
-| **visihue-mini v0.1.0 (INT8 W8A32)** | **97.62 M** | **101.3 MB** (-74%) | **127.1 ms** | **4.39–5.31 s** | **0.9544** | **0.9582** | **0.9280** | **0.0174** | **0.8969** | **0.9034** | **0.0387** |
+| **visihue-mini v0.2.0 (FP32)** | **98.14 M** | 392.9 MB | **139.0 ms** | **0.9555** | **0.9588** | **0.9305** | **0.0170** | **0.9020** | **0.9066** | **0.8311** | **0.0386** |
+| **visihue-mini v0.2.0 (FP16 W16A32)** | **98.14 M** | **196.8 MB** (-50%) | **139.0 ms** | **0.9555** | **0.9588** | **0.9305** | **0.0170** | **0.9020** | **0.9066** | **0.8311** | **0.0386** |
+| **visihue-mini v0.2.0 (INT8 W8A32)** | **98.14 M** | **104.0 MB** (-74%) | **139.2 ms** | **0.9548** | **0.9587** | **0.9293** | **0.0173** | **0.9024** | **0.9069** | **0.8318** | **0.0385** |
+| visihue-mini v0.1.0（FP32 基线） | 97.62 M | 390.8 MB | 126.3 ms | 0.9545 | 0.9583 | 0.9282 | 0.0173 | 0.8971 | 0.9036 | — | 0.0386 |
 | BiRefNet-V2（Swin-L 参考基线） | 312.90 M | 598.0 MB (FP16) | 294.0 ms | — | — | — | — | — | — | — | — |
 
-*\*注：括号内为 `epoch-5` 在 `HRSOD-400` 与 `DIS5K-VD` 上的峰值分数；正式发布的 `v0.1.0` 采用完整 8-epoch 权重以获得最优的域外实拍细发丝与动物胡须软边缘表现。相较 `BiRefNet-V2`，参数量减少 **3.2 倍**，INT8 体积缩小 **5.9 倍**，GPU 推理提速 **2.3 倍**。*
+*相较 `BiRefNet-V2`，`v0.2.0` 参数量减少 **3.19 倍**，INT8 权重体积缩小 **5.75 倍（仅 `104.0 MB`）**，GPU 推理提速 **2.11 倍**；同时相对 `v0.1.0` 在 `HRSOD-400`（`+0.23` fgIoU）与 `DIS5K-VD`（`+0.49` S-measure、`+0.30` maxF）全面提升。*
 
 ### 2. G6 域外真实实拍照片门禁（41 张高难实拍图，以 BiRefNet-V2 为参考）
 
 | ONNX 文件 | 精度方案 | 体积 | 压缩率 | 41 图 `fgIoU` ↑ | 41 图 `MAE` ↓ | `thin` 细结构 (`≥ 0.50`) | `holes` 镂空孔洞 (`≥ 0.50`) | `core` 主体实心度 (`≥ 0.95`) | `soft` 软边占比 (`≤ 0.05`) | 相对 FP32 漂移 | 门禁结论 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| `model.onnx` | FP32 | 390.8 MB | 1.00× | **0.9552** | **0.0152** | **0.5281** | **243/321 (75.7%)** | **0.9852** | **0.0236** | `0` | **PASS** |
-| `model_fp16.onnx` | W16A32 | **195.8 MB** | **2.00× (-49.9%)** | **0.9552** | **0.0152** | **0.5283** | **242/321 (75.4%)** | **0.9852** | **0.0236** | `1.3e-5` | **PASS** |
-| `model_int8_w8a32.onnx` | 逐通道 W8A32 | **101.3 MB** | **3.86× (-74.1%)** | **0.9551** | **0.0153** | **0.5264** | **246/321 (76.6%)** | **0.9852** | **0.0234** | `5.3e-4` | **PASS** |
+| `model.onnx` | FP32 | 392.9 MB | 1.00× | **0.9574** | **0.0148** | **0.5095**\* | **254/321 (79.1%)** | **0.9861** | **0.0227** | `0` | **PASS** |
+| `model_fp16.onnx` | W16A32 | **196.8 MB** | **2.00× (-49.9%)** | **0.9574** | **0.0148** | **0.5083** | **255/321 (79.4%)** | **0.9861** | **0.0227** | `1.2e-5` | **PASS** |
+| `model_int8_w8a32.onnx` | 逐通道 W8A32 | **104.0 MB** | **3.78× (-73.5%)** | **0.9576** | **0.0148** | **0.5028** | **253/321 (78.8%)** | **0.9862** | **0.0228** | `4.3e-4` | **PASS** |
+| *`v0.1.0` FP32（基线）* | *FP32* | *390.8 MB* | *1.00×* | *0.9552* | *0.0152* | *0.5281* | *243/321 (75.7%)* | *0.9852* | *0.0236* | *0* | *PASS* |
 
-**参数量构成（总计 `97.62 M`）**：`DINOv3 ViT-B/16` 主干 `85.70 M`（1–8 层冻结，9–12 层差分学习率微调）· 参数共享循环解码器 `8.88 M`（4 次循环复用同一组权重）· 6 尺度高频 BiRef 金字塔 `2.69 M` · 空间/类别头 + `ImageNetNorm` + `query_bank` `0.35 M`。
+*\*`0.5095` 为官方 CPU 门禁脚本 `scripts/real_photo_gate.py` 实测值（CUDA 侧为 `0.5086`）；三档变体全部通过 G6 门禁，并刷新 41 图 `fgIoU`、`MAE`、镂空孔洞保留率（`+3.4%`）、主体实心度 `core` 与更低软边占比 `soft` 纪录。*
+
+### 3. `v0.2.0` 核心架构与训练升级
+
+所有新增结构开关在 `MiniConfig` 中均为默认关闭的 opt-in 字段（完全兼容 `v0.1.x` 配置），导出的 `[1, 3, S, S] → (mask, alpha, class)` ONNX 张量接口契约保持不变：
+
+1. **`--spatial-prior`（`SpatialPriorEncoder`）**：轻量 4 级自底向上 CNN（`S:16 → S/2:32 → S/4:48 → S/8:64`，约 `0.33 M` 参数），直接编码 `[RGB, HighFreq]` 并以零初始化 `1×1` 残差注入 `S/8..S`。
+2. **`--half-head-bias` + `--loops 2`**：仅对前一半交叉注意力头施加 `mask_bias`，后一半永久保持无偏置全局视野，消除多步循环时的注意力塌缩。
+3. **`--clean-gate`**：语义主导 `ConvSgg`（`gelu(s + d * sigmoid(s))`，去掉 `+1.0` 常开偏置）与双向 `BoundaryRef`（`y * 2 * sigmoid(attn)`），将背景高对比边缘鬼影干净压至 `0.000`。
+4. **`--global-context`**：为 `S/32` `AsppSqueeze` 补齐 `d = 6` 空洞与全局平均池化（GAP）整图上下文分支。
+5. **`--slots-per-class 4`**：解耦多槽 `LoopedDecoder` 查询（背景/前景各 4 槽，4D softmax 加权平滑 max 聚合），显著缓解多主体构图中的单主体偏置与漏抠。
+6. **教师并集保护的 `bg_clean_loss` + 合成 `--poster-aug` / `--copypaste-prob`**：仅在 GT 与教师一致判定为背景的区域（`max(alpha_target, teacher) < 0.02`）施加鬼影抑制，保护 1px 猫须与细发丝不被误杀；同时修复 `src/loss.rs` 在 CUDA `B=1` 下的多轴 `sum_dims` 规约与 4D 面积均值下采样。
+
+*`1024²` Stage-2 训练提示：在 CubeCL 0.11.x CUDA 后端上建议使用 `--batch 1 --lr 3e-5 --warmup-steps 400`（等效 `--batch 2 --lr 6e-5 --warmup-steps 200`），以避开 `matmul_naive` 的 65,535 网格上限。*
+
+**参数量构成（总计 `98.14 M`）**：`DINOv3 ViT-B/16` 主干 `85.70 M` · 参数共享循环解码器 `8.88 M`（2 次循环复用 1 套权重，每类 4 槽）· 6 尺度高频 BiRef 金字塔 + `SpatialPriorEncoder` + GAP ASPP `3.21 M` · 空间/类别头 + `ImageNetNorm` + `query_bank` `0.35 M`。
 
 ---
 
@@ -107,24 +124,41 @@ cargo run --release -- eval  --ckpt runs/demo --data data/demo
 cargo run --release -- infer --ckpt runs/demo --image data/demo/images/000.png --out runs/demo/000-alpha.png
 ```
 
-### `v0.1.0` 两阶段正式训练配方（`512² → 1024²`）
+### `v0.2.0` 三阶段正式训练配方（`512² → 1024² → 细结构精修`）
 
 从 `facebookresearch/dinov3` 获取 `.pth` 预训练主干（`--backbone` 支持 `vit-s` 默认、`vit-b`、`vit-l`）：
 
 ```bash
-# Stage 1：512x512 预热训练（6 epochs）
+# Stage 1：512x512 协同预热训练（6 epochs）
 cargo run --release --features pytorch,cuda -- train \
     --data data/mix_v3 --backbone vit-b --weights models/dinov3_vitb16_pretrain_lvd1689m.pth \
-    --size 512 --mask-grid 64 --num-classes 2 --binary-mask --loops 4 \
-    --epochs 6 --batch 4 --lr 1e-4 --unfreeze-blocks 4 --backbone-lr-scale 0.05 \
-    --edge-weight 0.5 --augment --aux-sources p3m --source-cap 9421 --out runs/stage1-512
+    --size 512 --mask-grid 64 --num-classes 2 --binary-mask --loops 2 \
+    --spatial-prior --half-head-bias --clean-gate --global-context --slots-per-class 4 \
+    --epochs 6 --batch 4 --lr 2e-4 --unfreeze-blocks 8 --backbone-lr-scale 0.05 \
+    --edge-weight 0.5 --bg-clean-weight 1.0 --augment --poster-aug --copypaste-prob 0.25 \
+    --aux-sources p3m --source-cap 1800 --out runs/v020-s1-512
 
-# Stage 2：1024x1024 高频精细微调（8 epochs）
+# Stage 2：1024x1024 高频蒸馏精修（取 epoch-4）
 cargo run --release --features cuda -- train \
-    --data data/mix_v3 --init runs/stage1-512 --backbone vit-b \
-    --size 1024 --mask-grid 64 --num-classes 2 --binary-mask --loops 4 \
-    --epochs 8 --batch 2 --lr 5e-5 --unfreeze-blocks 4 --backbone-lr-scale 0.05 \
-    --edge-weight 0.5 --augment --aux-sources p3m --source-cap 9421 --out runs/v010-1024
+    --data data/mix_v3 --init runs/v020-s1-512 --backbone vit-b \
+    --size 1024 --mask-grid 64 --num-classes 2 --binary-mask --loops 2 \
+    --spatial-prior --half-head-bias --clean-gate --global-context --slots-per-class 4 \
+    --mask-targets targets/birefnet-1024 --alpha-targets targets/birefnet-1024 \
+    --distill-weight 0.5 --band-weight 1.0 --teacher-reliability 1 \
+    --epochs 6 --batch 1 --lr 3e-5 --warmup-steps 400 --unfreeze-blocks 8 --backbone-lr-scale 0.05 \
+    --boundary-gain 3 --alpha-ssim-weight 1 --edge-weight 0.5 --bg-clean-weight 1.5 \
+    --augment --poster-aug --copypaste-prob 0.25 --aux-sources p3m --source-cap 1600 --out runs/v020-s2-1024
+
+# Stage 3：1024x1024 边界带细结构精修（从 Stage-2 epoch-4 续训 1 epoch）
+cargo run --release --features cuda -- train \
+    --data data/mix_v3 --init runs/v020-s2-1024-ep4 --backbone vit-b \
+    --size 1024 --mask-grid 64 --num-classes 2 --binary-mask --loops 2 \
+    --spatial-prior --half-head-bias --clean-gate --global-context --slots-per-class 4 \
+    --mask-targets targets/birefnet-1024 --alpha-targets targets/birefnet-1024 \
+    --distill-weight 1.0 --band-weight 4.0 --teacher-reliability 1 \
+    --epochs 1 --batch 1 --lr 1.5e-5 --warmup-steps 200 --unfreeze-blocks 4 --backbone-lr-scale 0.05 \
+    --boundary-gain 3 --alpha-ssim-weight 1 --edge-weight 0.5 --bg-clean-weight 1.0 \
+    --augment --poster-aug --copypaste-prob 0.25 --aux-sources p3m --source-cap 1600 --out runs/v020-release
 ```
 
 ### 数据目录约定
@@ -144,9 +178,9 @@ root/alphas/*.png     可选，灰度软 alpha 目标真值
 | 子命令 | 参数 |
 | --- | --- |
 | `bank` | `--data --out --backbone --size --num-classes --weights --limit` |
-| `train` | `--data --out --epochs --batch --lr --backbone --size --num-classes --mask-grid --loops --val-frac --val-every --bank --weights --init --limit --binary-mask --mask-targets --alpha-targets --distill-weight --band-weight --teacher-reliability --alpha-iou-weight --alpha-ssim-weight --ssim-radius --loss-guard --no-backbone-norm --backbone-lr-scale --edge-weight --augment --unfreeze-blocks --warmup-steps --lr-min-factor --boundary-band --boundary-gain --source-cap --aux-sources --tui` |
+| `train` | `--data --out --epochs --batch --lr --backbone --size --num-classes --mask-grid --loops --val-frac --val-every --bank --weights --init --limit --binary-mask --mask-targets --alpha-targets --distill-weight --band-weight --teacher-reliability --alpha-iou-weight --alpha-ssim-weight --ssim-radius --loss-guard --no-backbone-norm --backbone-lr-scale --edge-weight --bg-clean-weight --augment --poster-aug --copypaste-prob --spatial-prior --half-head-bias --clean-gate --global-context --slots-per-class --unfreeze-blocks --warmup-steps --lr-min-factor --boundary-band --boundary-gain --source-cap --aux-sources --tui` |
 | `eval` | `--ckpt --data --val-frac --bank --binary-mask --alpha-targets` |
-| `export` | `--ckpt --out --backbone --size --num-classes --loops --check` |
+| `export` | `--ckpt --out --backbone --size --num-classes --loops --spatial-prior --half-head-bias --clean-gate --global-context --slots-per-class --check` |
 | `infer` | `--ckpt --image --out --loops --adaptive --bank` |
 | `convert` | `--weights --out --backbone --size --num-classes`（需 `--features pytorch`） |
 
@@ -205,7 +239,12 @@ python3 -m venv .venv && ./.venv/bin/pip install -r scripts/requirements.txt
 | `bias_floor` | `-8.0` | mask 引导注意力偏置下限 |
 | `memory_top_k` | `8` | 启用外部原型库时每张图检索的原型数 |
 | `adaptive` | `AdaptiveConfig::default()` | 宿主侧三信号早停阈值 |
-| `unfreeze_blocks` | `0` | 保持可训练的末尾主干层数（`v0.1.0` 为 `4`） |
+| `unfreeze_blocks` | `0` | 保持可训练的末尾主干层数（`v0.2.0` Stage 1/2 为 `8`，精修阶段为 `4`） |
+| `spatial_prior` | `false` | 启用自底向上 CNN `SpatialPriorEncoder`（`S→S/8`）零初始化残差注入 |
+| `half_head_bias` | `false` | 仅对前一半交叉注意力头施加 `mask_bias`，后一半永久保持全局视野 |
+| `clean_gate` | `false` | 语义主导 `ConvSgg` 门控（去掉 `+1.0` 常开偏置）与双向 `BoundaryRef`（`2 * sigmoid`），抑制背景边缘鬼影 |
+| `global_context` | `false` | 为 `S/32` `AsppSqueeze` 补齐 `d=6` 空洞与全局平均池化（GAP）整图上下文分支 |
+| `slots_per_class` | `0` | `LoopedDecoder` 每类解耦 latent query 槽位数（`0`/`1` 保持旧单槽行为，如 `4` 表示前景/背景各 4 槽） |
 | `backbone_norm` | `true` | 送入 DINOv3 前的图内 LVD-1689M 均值/方差归一化 |
 
 ---
@@ -254,4 +293,4 @@ scripts/acceptance.sh --level smoke
 
 ## 许可证
 
-仓库源码采用 Apache License 2.0 授权，详见 [LICENSE](LICENSE)。发布在 Hugging Face 上的 `v0.1.0` ONNX 预训练权重遵循 `CC-BY-NC-4.0` 非商业研究许可（继承自研究所用训练数据集与上游 DINOv3 主干权重条款，详见 [docs/MODEL_CARD.md](docs/MODEL_CARD.md)）。
+仓库源码采用 Apache License 2.0 授权，详见 [LICENSE](LICENSE)。发布在 Hugging Face 与 ModelScope 上的 `v0.2.0` ONNX 预训练权重遵循 `CC-BY-NC-4.0` 非商业研究许可（继承自研究所用训练数据集、公开教师蒸馏目标与上游 DINOv3 主干权重条款，详见 [docs/MODEL_CARD.zh-CN.md](docs/MODEL_CARD.zh-CN.md)）。

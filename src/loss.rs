@@ -34,12 +34,8 @@ pub fn cross_entropy(
         Some(w) => w.mul(mask.unsqueeze_dim::<4>(1)),
         None => mask.unsqueeze_dim::<4>(1),
     };
-    let num = nll
-        .mul(eff.clone())
-        .neg()
-        .sum_dims(&[0, 1, 2, 3])
-        .reshape([1]);
-    let den = eff.sum_dims(&[0, 1, 2, 3]).reshape([1]).clamp_min(1.0);
+    let num = nll.mul(eff.clone()).neg().mean();
+    let den = eff.mean().clamp_min(1e-6);
     num / den
 }
 
@@ -50,24 +46,26 @@ pub fn dice(
     ignore_index: i64,
     weight: Option<Tensor<4>>,
 ) -> Tensor<1> {
-    let [_b, c, _h, _w] = logits.dims();
+    let [b, c, h, w] = logits.dims();
     let (one_hot, mask) = split_target(target, c, ignore_index);
     let mask4 = mask.unsqueeze_dim::<4>(1);
     let probs = activation::softmax(logits, 1) * mask4.clone();
     let target4 = one_hot * mask4;
-    let support = target4
-        .clone()
-        .sum_dims(&[0, 2, 3])
-        .greater_elem(0.0)
-        .float();
+    let sum_per_class = |t: Tensor<4>| {
+        t.permute([1, 0, 2, 3])
+            .reshape([c, b * h * w])
+            .sum_dim(1)
+            .reshape([c])
+    };
+    let support = sum_per_class(target4.clone()).greater_elem(0.0).float();
     let (inter, card) = match weight {
-        Some(w) => (
-            (probs.clone() * target4.clone() * w.clone()).sum_dims(&[0, 2, 3]),
-            ((probs.powf_scalar(2.0) + target4.powf_scalar(2.0)) * w).sum_dims(&[0, 2, 3]),
+        Some(wt) => (
+            sum_per_class(probs.clone() * target4.clone() * wt.clone()),
+            sum_per_class((probs.powf_scalar(2.0) + target4.powf_scalar(2.0)) * wt),
         ),
         None => (
-            (probs.clone() * target4.clone()).sum_dims(&[0, 2, 3]),
-            (probs.powf_scalar(2.0) + target4.powf_scalar(2.0)).sum_dims(&[0, 2, 3]),
+            sum_per_class(probs.clone() * target4.clone()),
+            sum_per_class(probs.powf_scalar(2.0) + target4.powf_scalar(2.0)),
         ),
     };
     let score = (inter * 2.0 + 1.0) / (card + 1.0);
@@ -210,9 +208,14 @@ fn box_mean(t: &Tensor<4>, radius: usize) -> Tensor<4> {
 }
 
 /// Per-sample soft Jaccard loss on a single-channel probability map.
+/// Uses single-axis `sum_dim(1)` on `[B, C*H*W]` to avoid CubeCL multi-axis `sum_dims` bugs at `B=1`.
 pub fn iou_loss(prob: Tensor<4>, target: Tensor<4>) -> Tensor<1> {
-    let inter = (prob.clone() * target.clone()).sum_dims(&[1, 2, 3]);
-    let union = prob.sum_dims(&[1, 2, 3]) + target.sum_dims(&[1, 2, 3]) - inter.clone();
+    let [b, c, h, w] = prob.dims();
+    let n = c * h * w;
+    let p = prob.reshape([b, n]);
+    let t = target.reshape([b, n]);
+    let inter = (p.clone() * t.clone()).sum_dim(1);
+    let union = p.sum_dim(1) + t.sum_dim(1) - inter.clone();
     let iou = (inter + 1.0) / (union + 1.0);
     iou.neg().add_scalar(1.0).mean()
 }
@@ -372,21 +375,46 @@ pub fn boundary_edge_loss(
     acc.expect("non-empty").div_scalar(n)
 }
 
-/// Multi-scale deep supervision (BCE + optional IoU) across intermediate stages `s0..s3`.
+/// Exact 4D area-average downsampling for integer power-of-2 scale factors (avoids CUDA
+/// bilinear-downsampling & avg_pool2d quirks), falling back to `upsample` otherwise.
+fn downsample_area(target: Tensor<4>, ah: usize, aw: usize) -> Tensor<4> {
+    let [b, c, h, w] = target.dims();
+    if h == ah && w == aw {
+        return target;
+    }
+    if c == 1 && h > ah && w > aw && h.is_multiple_of(ah) && w.is_multiple_of(aw) {
+        let fh = h / ah;
+        let fw = w / aw;
+        target
+            .reshape([b, ah, fh, w])
+            .mean_dim(2)
+            .reshape([b, ah, aw, fw])
+            .mean_dim(3)
+            .reshape([b, 1, ah, aw])
+    } else {
+        crate::head::upsample(target, ah, aw)
+    }
+}
+
+/// Multi-scale deep supervision (BCE + optional IoU) across intermediate stages `s0..s4`.
+///
+/// Downsamples the ground-truth `target` via exact area averaging to each auxiliary head's native
+/// `[ah, aw]` grid instead of upsampling coarse `32x32` logits 32x to `1024x1024`, giving honest
+/// fractional area targets on boundary cells and avoiding late-epoch coarse BCE blow-up.
 pub fn multiscale_alpha_loss(
     aux_alphas: &[Tensor<4>],
     target: &Tensor<4>,
     iou_weight: f32,
 ) -> Tensor<1> {
     assert!(!aux_alphas.is_empty(), "aux_alphas must not be empty");
-    let [_, _, h, w] = target.dims();
     let n = aux_alphas.len() as f32;
     let mut acc: Option<Tensor<1>> = None;
     for a_logit in aux_alphas {
-        let a_up = crate::head::upsample(a_logit.clone(), h, w);
-        let mut term = bce_with_logits(a_up.clone(), target.clone()).mean();
+        let [_, _, ah, aw] = a_logit.dims();
+        let t_scale = downsample_area(target.clone().detach(), ah, aw).detach();
+        let mut term = bce_with_logits(a_logit.clone(), t_scale.clone()).mean();
         if iou_weight > 0.0 {
-            term = term + iou_loss(activation::sigmoid(a_up), target.clone()) * iou_weight;
+            term = term + iou_loss(activation::sigmoid(a_logit.clone()), t_scale) * iou_weight;
         }
         acc = Some(match acc {
             Some(prev) => prev + term,
@@ -394,6 +422,29 @@ pub fn multiscale_alpha_loss(
         });
     }
     acc.expect("non-empty").div_scalar(n)
+}
+
+/// Pure-background ghost-suppression loss: penalizes non-zero alpha predictions (`softplus(z)`)
+/// strictly on pure background pixels (`target < 0.02`), driving semi-transparent poster/overlay
+/// ghost outlines cleanly to `0.000` without penalizing foreground or genuine soft transitions.
+pub fn bg_clean_loss(logits: Tensor<4>, target: Tensor<4>) -> Tensor<1> {
+    let bg_mask = target.detach().lower_elem(0.02).float();
+    let zero_target = logits.zeros_like();
+    let fp_bce = bce_with_logits(logits, zero_target);
+    let num = (fp_bce * bg_mask.clone()).mean();
+    let den = bg_mask.mean().clamp_min(1e-6);
+    num / den
+}
+
+/// Reference target for `bg_clean_loss`: when a soft teacher plane is supplied, take the pixelwise
+/// union `max(alpha_target, teacher)` so thin structures recovered by the teacher (e.g. 1px cat
+/// whiskers or fine hair strands omitted from polygon GT masks) are exempt from background
+/// suppression while pixels both GT and teacher mark `< 0.02` still receive full suppression.
+pub fn bg_clean_ref(alpha_target: Tensor<4>, teacher: Option<&Tensor<4>>) -> Tensor<4> {
+    match teacher {
+        Some(t) => alpha_target.detach().max_pair(t.clone().detach()),
+        None => alpha_target.detach(),
+    }
 }
 
 #[cfg(test)]
@@ -535,5 +586,107 @@ mod tests {
         let lo = Tensor::<4>::full([1, 1, 8, 8], -80.0, &device);
         let loss = boundary_edge_loss(&[hi, lo], &alpha, &edges).into_scalar::<f32>();
         assert!(loss.is_finite() && loss >= 0.0, "got {loss}");
+    }
+
+    #[test]
+    fn bg_clean_loss_penalizes_background_ghosts_only() {
+        let device = Device::default();
+        let side = 8;
+        let mut t = vec![0.0f32; side * side];
+        let mut z_clean = vec![-10.0f32; side * side];
+        let mut z_ghost = vec![-10.0f32; side * side];
+        for y in 2..6 {
+            for x in 2..6 {
+                t[y * side + x] = 1.0;
+                // Foreground error must not affect bg_clean_loss.
+                z_clean[y * side + x] = -5.0;
+                z_ghost[y * side + x] = -5.0;
+            }
+        }
+        // Inject a semi-transparent background ghost in the top-left corner.
+        z_ghost[0] = 0.0;
+        z_ghost[1] = 1.0;
+
+        let target = Tensor::<4>::from_data(TensorData::new(t, [1, 1, side, side]), &device);
+        let l_clean = bg_clean_loss(
+            Tensor::<4>::from_data(TensorData::new(z_clean, [1, 1, side, side]), &device),
+            target.clone(),
+        )
+        .into_scalar::<f32>();
+        let l_ghost = bg_clean_loss(
+            Tensor::<4>::from_data(TensorData::new(z_ghost, [1, 1, side, side]), &device),
+            target,
+        )
+        .into_scalar::<f32>();
+        assert!(
+            l_clean < 1e-3,
+            "clean background must have tiny loss: {l_clean}"
+        );
+        assert!(
+            l_ghost > l_clean + 0.02,
+            "background ghost must increase loss: {l_ghost} vs {l_clean}"
+        );
+    }
+
+    #[test]
+    fn bg_clean_ref_protects_teacher_thin_structures() {
+        let device = Device::default();
+        // Polygon GT omits a 1px whisker at index 0; teacher predicts 0.6 there and 0.0 at index 1.
+        let hard = Tensor::<4>::from_data(
+            TensorData::new(vec![0.0f32, 0.0, 1.0, 1.0], [1, 1, 2, 2]),
+            &device,
+        );
+        let teacher = Tensor::<4>::from_data(
+            TensorData::new(vec![0.6f32, 0.0, 1.0, 1.0], [1, 1, 2, 2]),
+            &device,
+        );
+        let clean_ref = bg_clean_ref(hard, Some(&teacher));
+
+        // Predicting positive logit on the whisker (idx 0) with clean background (idx 1) must incur ~0 loss.
+        let z_whisker = Tensor::<4>::from_data(
+            TensorData::new(vec![4.0f32, -10.0, 5.0, 5.0], [1, 1, 2, 2]),
+            &device,
+        );
+        let l_whisker = bg_clean_loss(z_whisker, clean_ref.clone()).into_scalar::<f32>();
+        assert!(
+            l_whisker < 1e-3,
+            "teacher-detected whisker should not be penalized: {l_whisker}"
+        );
+
+        // Predicting positive logit on a shared background/overlay pixel (idx 1) must still be penalized.
+        let z_overlay = Tensor::<4>::from_data(
+            TensorData::new(vec![4.0f32, 2.0, 5.0, 5.0], [1, 1, 2, 2]),
+            &device,
+        );
+        let l_overlay = bg_clean_loss(z_overlay, clean_ref).into_scalar::<f32>();
+        assert!(
+            l_overlay > 1.0,
+            "shared background/overlay ghost must still be penalized: {l_overlay}"
+        );
+    }
+
+    #[test]
+    fn downsample_area_computes_exact_block_means_and_keeps_multiscale_bounded() {
+        let device = Device::default();
+        // 4x4 target with top-left 2x2 block = 1.0, rest 0.0; area-downsampled to 2x2 must be [1,0;0,0].
+        let mut t = vec![0.0f32; 16];
+        for y in 0..2 {
+            for x in 0..2 {
+                t[y * 4 + x] = 1.0;
+            }
+        }
+        let target = Tensor::<4>::from_data(TensorData::new(t, [1, 1, 4, 4]), &device);
+        let ds: Vec<f32> = downsample_area(target.clone(), 2, 2)
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+        assert_eq!(ds, vec![1.0, 0.0, 0.0, 0.0]);
+
+        let aux = vec![
+            Tensor::<4>::zeros([1, 1, 2, 2], &device),
+            Tensor::<4>::zeros([1, 1, 4, 4], &device),
+        ];
+        let loss = multiscale_alpha_loss(&aux, &target, 1.0).into_scalar::<f32>();
+        assert!(loss.is_finite() && loss < 2.0, "got {loss}");
     }
 }

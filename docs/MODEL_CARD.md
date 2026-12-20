@@ -20,7 +20,7 @@ tags:
 base_model: facebook/dinov3-vitb16-pretrain-lvd1689m
 ---
 
-# visihue-mini v0.1.0 — High-Frequency 1024×1024 Image Matting (ONNX)
+# visihue-mini v0.2.0 — High-Frequency 1024×1024 Image Matting (ONNX)
 
 English | [简体中文](MODEL_CARD.zh-CN.md)
 
@@ -29,13 +29,13 @@ English | [简体中文](MODEL_CARD.zh-CN.md)
 [![ModelScope Models](https://img.shields.io/badge/ModelScope-Models-624AFF.svg)](https://modelscope.cn/models/jkin8010/visihue-mini)
 [![ModelScope Studios](https://img.shields.io/badge/ModelScope-Studios-624AFF.svg)](https://modelscope.cn/studios/jkin8010/visihue-mini)
 [![GitHub Repository](https://img.shields.io/badge/GitHub-visihue--mini-181717?logo=github)](https://github.com/jkin8010/visihue-mini)
-![Version: 0.1.0](https://img.shields.io/badge/release-v0.1.0-0F6B62.svg)
+![Version: 0.2.0](https://img.shields.io/badge/release-v0.2.0-0F6B62.svg)
 
-**visihue-mini v0.1.0** is a compact **97.62 M** parameter high-resolution (`1024 × 1024`) image matting and dichotomous segmentation model trained in pure Rust on [Burn](https://github.com/tracel-ai/burn) and shipped as self-contained **ONNX** graphs (`FP32`, `FP16 W16A32`, and `Per-Channel INT8 W8A32`) for zero-dependency deployment on **ONNX Runtime** (CUDA & CPU).
+**visihue-mini v0.2.0** is a compact **98.14 M** parameter high-resolution (`1024 × 1024`) image matting and dichotomous segmentation model trained in pure Rust on [Burn](https://github.com/tracel-ai/burn) and shipped as self-contained **ONNX** graphs (`FP32`, `FP16 W16A32`, and `Per-Channel INT8 W8A32`) for zero-dependency deployment on **ONNX Runtime** (CUDA & CPU).
 
-It pairs an **ImageNet-normalized DINOv3 ViT-B/16** backbone and a **parameter-shared 4-loop cross-attention decoder** (`loopxDINO`) with a **6-scale high-frequency BiRef decoder** (`32 → 64 → 128 → 256 → 512 → 1024`), recovering 1-pixel cat whiskers, fine hair strands, bicycle spokes, and dense automotive honeycomb grilles at **3.2× fewer parameters**, **up to 5.9× smaller weight size (`101.3 MB` INT8)**, and **2.3× faster GPU latency** than `BiRefNet-V2` (312.9 M).
+It upgrades the `v0.1.0` architecture with a bottom-up **`SpatialPriorEncoder`**, **half-head global `mask_bias`** (`loops = 2`), **4 decoupled query slots per class**, **S/32 GAP + `d = 6` context**, and **clean semantic-dominant gating (`CleanGate`)** inside the 6-scale high-frequency BiRef decoder (`32 → 64 → 128 → 256 → 512 → 1024`). Compared to `BiRefNet-V2` (`312.90 M`), `v0.2.0` uses **3.19× fewer parameters**, **5.75× smaller INT8 weight size (`104.0 MB`)**, and **2.11× faster CUDA latency**, while improving both public benchmarks (`HRSOD-400`, `DIS5K-VD`) and real-photo openwork/multi-subject fidelity over `v0.1.0`.
 
-> **Release Note (v0.1.0)**: Production **ONNX weights** (`model.onnx`, `model_fp16.onnx`, `model_int8_w8a32.onnx`) and **interactive online demos** are available on both **Hugging Face** ([Models](https://huggingface.co/jkin8010/visihue-mini) · [Spaces Demo](https://huggingface.co/spaces/jkin8010/visihue-mini)) and **ModelScope** ([Models](https://modelscope.cn/models/jkin8010/visihue-mini) · [Studios Demo](https://modelscope.cn/studios/jkin8010/visihue-mini)). The Rust/Burn training source repository will be opened on GitHub after a few upcoming iterations.
+> **Release Note (v0.2.0)**: Production **ONNX weights** (`model.onnx`, `model_fp16.onnx`, `model_int8_w8a32.onnx`) and **interactive online demos** are published on both **Hugging Face** ([Models](https://huggingface.co/jkin8010/visihue-mini) · [Spaces Demo](https://huggingface.co/spaces/jkin8010/visihue-mini)) and **ModelScope** ([Models](https://modelscope.cn/models/jkin8010/visihue-mini) · [Studios Demo](https://modelscope.cn/studios/jkin8010/visihue-mini)). The Rust/Burn training source repository will be opened on GitHub after a few upcoming iterations.
 
 ---
 
@@ -44,13 +44,13 @@ It pairs an **ImageNet-normalized DINOv3 ViT-B/16** backbone and a **parameter-s
 ![Architecture](architecture.png)
 
 1. **Dual-Path Input (`1024 × 1024 RGB`, `[0, 1]`)**:
-   - **Semantic path**: In-graph `ImageNetNorm` (`LVD-1689M`) feeds `DINOv3 ViT-B/16` (blocks `1–8` frozen, blocks `9–12` fine-tuned), emitting final patch tokens (`64 × 64`, `D = 768`) plus **4 intermediate layer taps** (`blocks 3, 6, 9, 12`).
-   - **High-frequency detail path**: Raw `[0, 1]` RGB bypasses `ImageNetNorm` into a frozen analytical `HighFreqFilter` (`3-ch RGB + 3-ch RGB high-pass + 2-ch Sobel Gx/Gy = 8 ch`), preserving 1 px strands and openwork edges from step 0.
-2. **Parameter-Shared Looped Decoder (`loops = 4`)**:
-   - A single transformer decoder body (`self-attention → cross-attention Q,K/V → FFN`) executes 4 iterations with per-step `adaLN[t]` modulation, contraction-damped residuals (`clamped [0, 1]`), and a mask-guided attention prior `bias[t-1]` derived from the previous step's coarse mask. Depth does not multiply parameters.
-3. **6-Scale High-Frequency BiRef Decoder (`S/32 → S/16 → S/8 → S/4 → S/2 → S`)**:
-   - Root `ASPP + FiLM` at `S/32` (`32²`) conditions multi-dilation semantics on the looped foreground query `fg_query`.
-   - Top-down stages inject lossless Space-to-Depth (`pixel_unshuffle`) detail through Semantically Guided Gates (`ConvSgg`), Dual-Branch blocks, and learned full-channel `BoundaryRef` residual attention, with **multi-dilation (`d = 1, 2, 4`) high-frequency branches** at `S/4` (`256²`) and `S/2` (`512²`) plus `d = 2` fusion at full resolution `S` (`1024²`) to emit a native `1024 × 1024` soft alpha matte.
+   - **Semantic path**: In-graph `ImageNetNorm` (`LVD-1689M`) feeds `DINOv3 ViT-B/16`, emitting final patch tokens (`64 × 64`, `D = 768`) plus **4 intermediate layer taps** (`blocks 3, 6, 9, 12`).
+   - **High-frequency + spatial prior path**: Raw `[0, 1]` RGB bypasses `ImageNetNorm` into a frozen analytical `HighFreqFilter` (`3-ch RGB + 3-ch RGB high-pass + 2-ch Sobel Gx/Gy = 8 ch`), feeding both direct `pixel_unshuffle` taps and the 4-stage bottom-up `SpatialPriorEncoder` (`S:16 → S/2:32 → S/4:48 → S/8:64`, zero-init residual injection).
+2. **Multi-Slot Parameter-Shared Looped Decoder (`loops = 2`, `slots_per_class = 4`)**:
+   - A single transformer decoder body executes 2 iterations over **8 decoupled latent queries** (4 BG + 4 FG, pooled per class via 4D softmax-weighted smooth max) with per-step `adaLN[t]` modulation and **half-head `mask_bias`** (first half focus-guided, second half globally unbiased).
+3. **Clean-Gated 6-Scale High-Frequency BiRef Decoder (`S/32 → S/16 → S/8 → S/4 → S/2 → S`)**:
+   - Root `AsppSqueeze + FiLM` at `S/32` (`32²`) adds `d = 6` dilation and Global Average Pooling (GAP) for full-frame context.
+   - Top-down stages fuse Space-to-Depth detail through semantic-dominant `ConvSgg` (`gelu(s + d * sigmoid(s))`, removing `+1.0` always-open leakage), Dual-Branch blocks, and bidirectional `BoundaryRef` (`y * 2 * sigmoid(attn)`), emitting a native `1024 × 1024` soft alpha matte.
 
 <details>
 <summary>Supervision lineage view (per-step loop, 5-scale deep, and 4× GT-gated edge taps)</summary>
@@ -63,16 +63,15 @@ It pairs an **ImageNet-normalized DINOv3 ViT-B/16** backbone and a **parameter-s
 
 ## Benchmarks & Model Comparison (`1024 × 1024`)
 
-### 1. Standard High-Resolution Benchmarks & Efficiency vs. BiRefNet-V2
+### 1. Standard High-Resolution Benchmarks & Efficiency vs. `v0.1.0` and BiRefNet-V2
 
-| Model | Params | ONNX Weight Size | RTX 4080S CUDA | HRSOD-400 `S_m` ↑ | HRSOD-400 `maxF` ↑ | HRSOD-400 `fgIoU` ↑ | HRSOD-400 `MAE` ↓ | DIS5K-VD (470) `S_m` ↑ | DIS5K-VD `maxF` ↑ | DIS5K-VD `MAE` ↓ |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **visihue-mini v0.1.0 (FP32)** | **97.62 M** | 390.8 MB | **126.3 ms** (7.9 FPS) | **0.9545** *(0.9552\*)* | **0.9583** | **0.9282** *(0.9291\*)* | **0.0173** *(0.0167\*)* | **0.8971** *(0.8985\*)* | **0.9036** *(0.9042\*)* | **0.0386** *(0.0377\*)* |
-| **visihue-mini v0.1.0 (FP16 W16A32)** | **97.62 M** | **195.8 MB** (-50%) | **126.3 ms** (7.9 FPS) | **0.9545** | **0.9583** | **0.9282** | **0.0173** | **0.8971** | **0.9036** | **0.0386** |
-| **visihue-mini v0.1.0 (INT8 W8A32)** | **97.62 M** | **101.3 MB** (-74%) | **127.1 ms** (7.9 FPS) | **0.9544** | **0.9582** | **0.9280** | **0.0174** | **0.8969** | **0.9034** | **0.0387** |
-| BiRefNet-V2 (Swin-L reference) | 312.90 M | 598.0 MB (FP16) | 294.0 ms (3.4 FPS) | — | — | — | — | — | — | — |
-
-*\*Parenthetical values mark the `epoch-5` checkpoint peak on held-out `HRSOD-400` and `DIS5K-VD`; shipped `v0.1.0` weights use the final 8-epoch checkpoint for maximum real-photo thin-strand and fur recall.*
+| Model | Params | ONNX Weight Size | RTX 4080S CUDA | HRSOD-400 `S_m` ↑ | HRSOD-400 `maxF` ↑ | HRSOD-400 `fgIoU` ↑ | HRSOD-400 `MAE` ↓ | DIS5K-VD (470) `S_m` ↑ | DIS5K-VD `maxF` ↑ | DIS5K-VD `fgIoU` ↑ | DIS5K-VD `MAE` ↓ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **visihue-mini v0.2.0 (FP32)** | **98.14 M** | 392.9 MB | **139.0 ms** (7.2 FPS) | **0.9555** | **0.9588** | **0.9305** | **0.0170** | **0.9020** | **0.9066** | **0.8311** | **0.0386** |
+| **visihue-mini v0.2.0 (FP16 W16A32)** | **98.14 M** | **196.8 MB** (-50%) | **139.0 ms** (7.2 FPS) | **0.9555** | **0.9588** | **0.9305** | **0.0170** | **0.9020** | **0.9066** | **0.8311** | **0.0386** |
+| **visihue-mini v0.2.0 (INT8 W8A32)** | **98.14 M** | **104.0 MB** (-74%) | **139.2 ms** (7.2 FPS) | **0.9548** | **0.9587** | **0.9293** | **0.0173** | **0.9024** | **0.9069** | **0.8318** | **0.0385** |
+| visihue-mini v0.1.0 (FP32 baseline) | 97.62 M | 390.8 MB | 126.3 ms (7.9 FPS) | 0.9545 | 0.9583 | 0.9282 | 0.0173 | 0.8971 | 0.9036 | — | 0.0386 |
+| BiRefNet-V2 (Swin-L reference) | 312.90 M | 598.0 MB (FP16) | 294.0 ms (3.4 FPS) | — | — | — | — | — | — | — | — |
 
 ### 2. Out-of-Domain Real-Photo Gate (41 Challenging Real Photos vs. BiRefNet-V2)
 
@@ -80,11 +79,14 @@ Evaluated across 41 real-world photographs outside the training distribution (de
 
 | Variant | File | Size | Compression | Mean `fgIoU` ↑ | Mean `MAE` ↓ | `thin` Recall (`≥ 0.50`) | Openwork `holes` (`≥ 0.50`) | Interior `core` (`≥ 0.95`) | Boundary `soft` (`≤ 0.05`) | Drift vs. FP32 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **FP32** | `model.onnx` | 390.8 MB | 1.00× | **0.9552** | **0.0152** | **0.5281** | **243 / 321 (75.7%)** | **0.9852** | **0.0236** | `0.00000` |
-| **FP16 (W16A32)** | `model_fp16.onnx` | **195.8 MB** | **2.00× (-49.9%)** | **0.9552** | **0.0152** | **0.5283** | **242 / 321 (75.4%)** | **0.9852** | **0.0236** | **`0.000013`** |
-| **INT8 (Per-Ch W8A32)** | `model_int8_w8a32.onnx` | **101.3 MB** | **3.86× (-74.1%)** | **0.9551** | **0.0153** | **0.5264** | **246 / 321 (76.6%)** | **0.9852** | **0.0234** | **`0.000528`** |
+| **FP32** | `model.onnx` | 392.9 MB | 1.00× | **0.9574** | **0.0148** | **0.5095**\* | **254 / 321 (79.1%)** | **0.9861** | **0.0227** | `0.00000` |
+| **FP16 (W16A32)** | `model_fp16.onnx` | **196.8 MB** | **2.00× (-49.9%)** | **0.9574** | **0.0148** | **0.5083** | **255 / 321 (79.4%)** | **0.9861** | **0.0227** | **`0.000012`** |
+| **INT8 (Per-Ch W8A32)** | `model_int8_w8a32.onnx` | **104.0 MB** | **3.78× (-73.5%)** | **0.9576** | **0.0148** | **0.5028** | **253 / 321 (78.8%)** | **0.9862** | **0.0228** | **`0.000428`** |
+| *`v0.1.0` FP32* | *`model.onnx`* | *390.8 MB* | *1.00×* | *0.9552* | *0.0152* | *0.5281* | *243 / 321 (75.7%)* | *0.9852* | *0.0236* | *`0.00000`* |
 
-> **Why W16A32 and Per-Channel W8A32?** DINOv3 ViT register tokens produce large activation outliers that overflow pure FP16 Tensor Core accumulations (`> 65504 → NaN`) and degrade dynamic-activation INT8. Storing weights in **FP16 (`W16A32`)** or **per-channel symmetric INT8 (`W8A32` via `DequantizeLinear`)** while keeping activations in FP32 cuts size by **50%–74%** with **zero NaN** and `< 0.06%` pixel drift on both CUDA and CPU.
+*\*`0.5095` measured by the official CPU `scripts/real_photo_gate.py` gate (`0.5086` on CUDA).*
+
+> **Why W16A32 and Per-Channel W8A32?** DINOv3 ViT register tokens produce large activation outliers that overflow pure FP16 Tensor Core accumulations (`> 65504 → NaN`) and degrade dynamic-activation INT8. Storing weights in **FP16 (`W16A32`)** or **per-channel symmetric INT8 (`W8A32` via `DequantizeLinear`)** while keeping activations in FP32 cuts size by **50%–74%** (and speeds up INT8 cold load to `0.14–0.16 s`) with **zero NaN** and `< 0.05%` pixel drift on both CUDA and CPU.
 
 ---
 
@@ -92,15 +94,15 @@ Evaluated across 41 real-world photographs outside the training distribution (de
 
 | File | Precision | Bytes | Size (MB, $10^6$) | SHA-256 (first 12) | Recommended Use |
 | --- | --- | ---: | ---: | --- | --- |
-| `model_fp16.onnx` | **W16A32** (FP16 weights, FP32 compute) | `195,752,190` | **195.8 MB** | `2c09fd2ded6e` | **Default production choice** (50% smaller, bit-level parity) |
-| `model_int8_w8a32.onnx` | **Per-Channel W8A32** (INT8 weights, FP32 compute) | `101,288,648` | **101.3 MB** | `e8c696de6157` | **Edge / Space / bandwidth-constrained deployment** (-74.1%) |
-| `model.onnx` | **FP32** | `390,750,951` | **390.8 MB** | `6057ad862bb2` | Reference full-precision graph |
-| `config.json` | JSON metadata | `372` | — | — | Model architecture configuration |
+| `model_fp16.onnx` | **W16A32** (FP16 weights, FP32 compute) | `196,825,025` | **196.8 MB** | `ee21ed3ff991` | **Default production choice** (50% smaller, bit-level parity) |
+| `model_int8_w8a32.onnx` | **Per-Channel W8A32** (INT8 weights, FP32 compute) | `103,985,015` | **104.0 MB** | `abe492100e99` | **Edge / Space / bandwidth-constrained deployment** (-73.5%) |
+| `model.onnx` | **FP32** | `392,872,308` | **392.9 MB** | `8f0d35738605` | Reference full-precision graph (`rel ≤ 5.2e-6` vs Burn) |
+| `config.json` | JSON metadata | `495` | — | `7977af7da780` | Model architecture configuration |
 
-**Parameter breakdown (`97.62 M` total)**:
-- `DINOv3 ViT-B/16` backbone: **`85.70 M`** (blocks `1–8` frozen, blocks `9–12` fine-tuned)
-- Parameter-shared looped cross-attention decoder (`4` loops × `1` body): **`8.88 M`**
-- 6-scale high-frequency BiRef pyramid (`S/32 → S`): **`2.69 M`**
+**Parameter breakdown (`98.14 M` total)**:
+- `DINOv3 ViT-B/16` backbone: **`85.70 M`**
+- Parameter-shared looped cross-attention decoder (`2` loops × `1` body, `4` slots/class, `half_head_bias`): **`8.88 M`**
+- 6-scale clean-gated BiRef pyramid + `SpatialPriorEncoder` + GAP/d=6 ASPP (`S/32 → S`): **`3.21 M`**
 - Coarse spatial / class heads, `ImageNetNorm` buffers & learned `query_bank`: **`0.35 M`**
 
 ---
@@ -124,7 +126,7 @@ import onnxruntime as ort
 from huggingface_hub import hf_hub_download
 from PIL import Image
 
-# 1. Download the recommended 195.8 MB W16A32 model (or "model_int8_w8a32.onnx" at 101.3 MB)
+# 1. Download the recommended 196.8 MB W16A32 model (or "model_int8_w8a32.onnx" at 104.0 MB)
 onnx_path = hf_hub_download(repo_id="jkin8010/visihue-mini", filename="model_fp16.onnx")
 session = ort.InferenceSession(
     onnx_path,
@@ -158,7 +160,7 @@ rgba.save("cutout.png")
 ## Limitations & License
 
 - **Fixed `1024 × 1024` inference grid**: Very wide panoramic images are squashed during inference and restored afterward; crop or pad extreme aspect ratios for best thin-strand fidelity.
-- **License (`CC-BY-NC-4.0`)**: `v0.1.0` weights were trained on a mixture of `HRSOD-TR`, `DIS5K-TR`, `AM-2K`, and `P3M`, which carry **non-commercial research (`CC-BY-NC-4.0`)** terms, and inherit the upstream Meta **DINOv3** license for the backbone.
+- **License (`CC-BY-NC-4.0`)**: `v0.2.0` weights were trained on a public mixture of `HRSOD-TR`, `DIS5K-TR`, `AM-2K`, and `P3M` with soft distillation targets from `BiRefNet-V2-HRSOD`, carrying **non-commercial research (`CC-BY-NC-4.0`)** terms and inheriting the upstream Meta **DINOv3** license for the backbone.
 
 ## Citation & Acknowledgements
 
@@ -167,7 +169,7 @@ rgba.save("cutout.png")
   title  = {visihue-mini: High-Frequency 6-Scale BiRef & Looped DINOv3 Matting in Rust on Burn},
   author = {jkin8010},
   year   = {2026},
-  note   = {Version 0.1.0 (ONNX Release)}
+  note   = {Version 0.2.0 (ONNX Release)}
 }
 ```
 

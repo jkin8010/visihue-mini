@@ -6,8 +6,8 @@ use burn::tensor::{Device, Int, Tensor, TensorData};
 
 use visihue_mini::config::{BackboneSize, MiniConfig};
 use visihue_mini::loss::{
-    alpha_loss_shaped, boundary_edge_loss, cascade_loss, cross_entropy, image_edge_map,
-    multiscale_alpha_loss,
+    alpha_loss_shaped, bg_clean_loss, boundary_edge_loss, cascade_loss, cross_entropy,
+    image_edge_map, multiscale_alpha_loss,
 };
 use visihue_mini::model::{ForwardOpts, VisiHueMini};
 
@@ -137,6 +137,105 @@ fn old_config_without_backbone_norm_loads_false() {
     assert!(!stripped.contains("backbone_norm"));
     let parsed: MiniConfig = serde_json::from_str(&stripped).expect("legacy config");
     assert!(!parsed.backbone_norm, "legacy config keeps raw [0,1]");
+    assert!(
+        !parsed.spatial_prior,
+        "legacy config disables spatial_prior"
+    );
+    assert!(
+        !parsed.half_head_bias,
+        "legacy config disables half_head_bias"
+    );
+    assert!(!parsed.clean_gate, "legacy config disables clean_gate");
+    assert!(
+        !parsed.global_context,
+        "legacy config disables global_context"
+    );
+    assert_eq!(
+        parsed.slots_per_class, 0,
+        "legacy config keeps single slot per class"
+    );
+}
+
+#[test]
+fn spatial_prior_and_half_head_bias_forward_backward() {
+    let device = Device::autodiff(Device::default());
+    let mut cfg = tiny_cfg();
+    cfg.spatial_prior = true;
+    cfg.half_head_bias = true;
+    assert!(cfg.validate().is_ok());
+
+    let model = VisiHueMini::from_weights(&cfg, &device, None).unwrap();
+    let (image, mask, alpha) = toy_batch(1, cfg.img_size, &device);
+    let out = model.forward(
+        image.clone(),
+        &cfg,
+        None,
+        &ForwardOpts {
+            loops: 2,
+            adaptive: false,
+        },
+    );
+    assert_eq!(out.mask.dims(), [1, 2, 64, 64]);
+    assert_eq!(out.alpha.dims(), [1, 1, 64, 64]);
+    assert_eq!(out.class.dims(), [1, 2, 2]);
+
+    let edges = image_edge_map(image);
+    let loss = cascade_loss(&out.step_masks, mask, 255, None)
+        + alpha_loss_shaped(out.alpha, alpha.clone(), 1.0, 0.3, 2)
+        + multiscale_alpha_loss(&out.aux_alphas, &alpha, 1.0) * 0.5
+        + boundary_edge_loss(&out.edge_logits, &alpha, &edges) * 0.5;
+    let value = loss.clone().into_scalar::<f32>();
+    assert!(value.is_finite(), "loss must be finite, got {value}");
+
+    let raw_grads = loss.backward();
+    let grads = GradientsParams::from_grads(raw_grads, &model);
+    assert!(!grads.is_empty(), "spatial_prior model must produce grads");
+    let mut optim = AdamWConfig::new().init();
+    let _model = optim.step(1e-4, model, grads);
+}
+
+#[test]
+fn v04_clean_gate_global_context_and_multi_slot_forward_backward() {
+    let device = Device::autodiff(Device::default());
+    let mut cfg = tiny_cfg();
+    cfg.spatial_prior = true;
+    cfg.half_head_bias = true;
+    cfg.clean_gate = true;
+    cfg.global_context = true;
+    cfg.slots_per_class = 4;
+    assert!(cfg.validate().is_ok());
+    assert_eq!(cfg.total_queries(), 8);
+
+    let model = VisiHueMini::from_weights(&cfg, &device, None).unwrap();
+    let (image, mask, alpha) = toy_batch(1, cfg.img_size, &device);
+    let out = model.forward(
+        image.clone(),
+        &cfg,
+        None,
+        &ForwardOpts {
+            loops: 2,
+            adaptive: false,
+        },
+    );
+    // Exported tensor contract stays strictly [B, C, S, S], [B, 1, S, S], [B, C, C].
+    assert_eq!(out.mask.dims(), [1, 2, 64, 64]);
+    assert_eq!(out.alpha.dims(), [1, 1, 64, 64]);
+    assert_eq!(out.class.dims(), [1, 2, 2]);
+
+    let edges = image_edge_map(image);
+    let loss = cascade_loss(&out.step_masks, mask, 255, None)
+        + alpha_loss_shaped(out.alpha.clone(), alpha.clone(), 1.0, 0.3, 2)
+        + multiscale_alpha_loss(&out.aux_alphas, &alpha, 1.0) * 0.5
+        + boundary_edge_loss(&out.edge_logits, &alpha, &edges) * 0.5
+        + bg_clean_loss(out.alpha, alpha) * 1.0;
+    let value = loss.clone().into_scalar::<f32>();
+    assert!(value.is_finite(), "v0.4 loss must be finite, got {value}");
+
+    let raw_grads = loss.backward();
+    let grads = GradientsParams::from_grads(raw_grads, &model);
+    assert!(!grads.is_empty(), "v0.4 model must produce grads");
+    let mut optim = AdamWConfig::new().init();
+    let _model = optim.step(1e-4, model, grads);
 }
 
 #[test]
