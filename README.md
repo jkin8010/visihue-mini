@@ -62,14 +62,14 @@ All new architectural flags are opt-in in `MiniConfig` (defaulting to legacy `v0
 
 ![architecture](docs/architecture.png)
 
-A `[0, 1]` RGB input splits into two paths: in-graph `ImageNetNorm` (`LVD-1689M`) feeds a **DINOv3 ViT-B/16** backbone (blocks `1–8` frozen, `9–12` fine-tuned with differential LR `--backbone-lr-scale 0.05`) emitting final patch tokens plus **4 intermediate layer taps** (`blocks 3/6/9/12` on ViT-S/B, `6/12/18/24` on ViT-L), while raw `[0, 1]` RGB bypasses `ImageNetNorm` through a frozen analytical `HighFreqFilter` (`RGB + RGB high-pass + Sobel Gx/Gy`, 8 ch).
+A `[0, 1]` RGB input splits into two paths: in-graph `ImageNetNorm` (`LVD-1689M`) feeds a **DINOv3 ViT-B/16** backbone (blocks `1–4` frozen, `5–12` fine-tuned in Stage 1/2 with differential LR `--backbone-lr-scale 0.05`) emitting final patch tokens plus **4 intermediate layer taps** (`blocks 3/6/9/12` on ViT-S/B, `6/12/18/24` on ViT-L), while raw `[0, 1]` RGB bypasses `ImageNetNorm` through a frozen analytical `HighFreqFilter` (`RGB + RGB high-pass + Sobel Gx/Gy`, 8 ch) and the 4-stage bottom-up `SpatialPriorEncoder` (`S → S/8`, zero-init residual injection).
 
-**One parameter-shared looped decoder** reads the patch tokens four times (`loops = 4`, carrying `adaLN[t]` step conditioning and mask-guided attention prior `bias[t-1]`), feeding `fg_query (FiLM)` into a cohesive **6-scale BiRef decoder** (`S/32 → S/16 → S/8 → S/4 → S/2 → S` via `ASPP + FiLM`, lossless Space-to-Depth `pixel_unshuffle`, multi-dilation `d = 1, 2, 4` at `S/4` & `S/2`, `d = 2` at `S`, `ConvSgg`, Dual-Branch `groups = 1` Tensor Core convs, and `BoundaryRef` residual attention). Three tensors exit the exported graph at `≥` input resolution:
-- `mask logits` (`[1, C, S, S]`, refined from `S/4 mask_feat` and upsampled to `S`),
+**One parameter-shared looped decoder** reads the patch tokens twice (`loops = 2`, over `4 slots/class` = `8` decoupled learned queries, carrying `adaLN[t]` step conditioning and **half-head** mask-guided attention prior `half-head bias[t-1]`, keeping 50% of heads globally unbiased), feeding `fg_query (FiLM)` into a cohesive **6-scale BiRef decoder** (`S/32 → S/16 → S/8 → S/4 → S/2 → S` via `ASPP + GAP + FiLM` with `d = 1, 2, 4, 6`, lossless Space-to-Depth `pixel_unshuffle` + `SpatialPrior`, multi-dilation `d = 1, 2, 4` at `S/4` & `S/2`, `d = 2` at `S`, and `CleanGate`: semantic-dominant `ConvSgg` + bidirectional `BoundaryRef 2σ`). Three tensors exit the exported graph at `≥` input resolution:
+- `mask logits` (`[1, C, S, S]`, pooled from `S/4 mask_feat` via slot softmax-max and upsampled to `S`),
 - `alpha matte` (`[1, 1, S, S]`, decoded natively at full `S × S`),
 - `class logits` (`[1, C, C]`).
 
-A second diagram showing the per-step loop ticks (`0..3`), 5-scale deep supervision (`S/32..S/2`), and 4× GT-gated edge supervision (`S/16..S/2`) explicitly is in [docs/architecture-alt.png](docs/architecture-alt.png).
+A second diagram showing the per-step loop ticks (`0..1`), 5-scale area-averaged deep supervision (`S/32..S`), `bg_clean`, `BiRefNet-V2` teacher distillation, and 4× GT-gated edge supervision (`S/16..S/2`) explicitly is in [docs/architecture-alt.png](docs/architecture-alt.png).
 
 ---
 
