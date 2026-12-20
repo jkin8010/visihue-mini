@@ -499,8 +499,52 @@ avoids the 65,535 `matmul_naive` grid limit hit at `1024² × batch=2` on CubeCL
 
 - Solid, textureless flat foreground shapes on uniform high-contrast backgrounds can be hollowed
   out (only outer edges retained). This occurred identically at both `epoch-5` and `epoch-7`,
-  indicating an early-training bias rather than late-epoch overfitting. Future work should test
-  a 2×2 ablation of `--spatial-prior` vs `--half-head-bias` and soft-teacher distillation.
+  indicating an early-training bias rather than late-epoch overfitting.
+
+## `v0.2.0` Release: Clean Gating, GAP Context, Multi-Slot Queries & Teacher-Guarded Polish
+
+Built on top of the `SpatialPriorEncoder` + `half_head_bias` + `loops = 2` baseline above, the
+final `v0.2.0` release resolves four structural and optimization failure modes using strictly public
+training data (`HRSOD-TR` + `DIS5K-TR` + `AM-2K` + `P3M`, 15,831 pairs) and public `BiRefNet-V2-HRSOD`
+`1024²` soft teacher targets:
+
+1. **Architecture (`--clean-gate --global-context --slots-per-class 4`)**:
+   - Replaced additive `ConvSgg` (`+1.0` open bias) and one-way `BoundaryRef` (`attn + 1.0`) with
+     semantic-dominant gating (`gelu(s + d * sigmoid(s))`) and bidirectional `BoundaryRef`
+     (`y * 2 * sigmoid(attn)`), eliminating semi-transparent high-contrast background edge ghosts.
+   - Added `d = 6` dilation and Global Average Pooling (GAP) to `S/32` `AsppSqueeze` for full-frame
+     layout awareness, plus 4 decoupled query slots per class in `LoopedDecoder` (`slots_per_class = 4`)
+     so multi-subject compositions do not collapse to a single foreground instance.
+2. **CUDA `B = 1` loss reduction & exact downsampling (`src/loss.rs`)**:
+   - Eliminated multi-axis `sum_dims` in `iou_loss` and `dice` (which caused ~100× loss spikes on
+     `burn-cuda` at `B = 1`) and replaced `upsample` downsampling in `multiscale_alpha_loss` with
+     exact 4D area averaging (`downsample_area`).
+3. **Synthetic data diversity (`--poster-aug --copypaste-prob 0.25`)**:
+   - Zero-private-data synthetic margin overlays (`mask = 0, alpha = 0, teacher = 0`) and
+     training-split-only secondary foreground union composites.
+4. **G6 thin-structure root cause & `bg_clean_ref` fix**:
+   - After Stage 1 (`512²`, 6 ep) → Stage 2 (`1024²`, 6 ep, `--distill-weight 0.5 --band-weight 1
+     --bg-clean-weight 1.5`), `epoch-4` surpassed `v0.1.0` on `HRSOD-400` (`S_m 0.9565, fgIoU 0.9317`),
+     `DIS5K-VD` (`S_m 0.9021, maxF 0.9061`), and G6 `fgIoU / MAE / holes / core / soft`, but missed
+     the `G6` thin-structure threshold (`thin = 0.4722 < 0.50`).
+   - Root cause: `bg_clean_loss` gated solely on hard polygon `alpha_target < 0.02`, crushing 1 px
+     whiskers and fine hair strands absent from polygon GT masks. Fixing `bg_clean_ref` to take
+     `max(alpha_target, teacher)` exempts teacher-recovered thin structures while retaining full
+     background/overlay suppression.
+   - A 1-epoch band-weighted polish (`--lr 1.5e-5 --unfreeze-blocks 4 --distill-weight 1.0
+     --band-weight 4.0 --bg-clean-weight 1.0`) from Stage-2 `epoch-4` lifted G6 `thin` to
+     **`0.5095`** (CPU gate; `0.5086` CUDA) and raised `holes` to **`254/321 (79.1%)`**, passing all
+     G0–G6 gates across `FP32`, `FP16 (W16A32)`, and `INT8 (Per-Ch W8A32)`.
+
+| Variant | Size | HRSOD-400 `S_m` / `maxF` / `fgIoU` / `MAE` | DIS5K-VD `S_m` / `maxF` / `fgIoU` / `MAE` | G6 41-Photo `fgIoU` / `MAE` / `thin` / `holes` / `core` / `soft` | Drift vs FP32 |
+| --- | ---: | --- | --- | --- | ---: |
+| `v0.1.0` FP32 | 390.8 MB | 0.9545 / 0.9583 / 0.9282 / 0.0173 | 0.8971 / 0.9036 / — / 0.0386 | 0.9552 / 0.0152 / 0.5281 / 243/321 (75.7%) / 0.9852 / 0.0236 | `0` |
+| **`v0.2.0` FP32** | 392.9 MB | **0.9555 / 0.9588 / 0.9305 / 0.0170** | **0.9020 / 0.9066 / 0.8311 / 0.0386** | **0.9574 / 0.0148 / 0.5095 / 254/321 (79.1%) / 0.9861 / 0.0227** | `0` |
+| **`v0.2.0` FP16** | **196.8 MB** | **0.9555 / 0.9588 / 0.9305 / 0.0170** | **0.9020 / 0.9066 / 0.8311 / 0.0386** | **0.9574 / 0.0148 / 0.5083 / 255/321 (79.4%) / 0.9861 / 0.0227** | `1.2e-5` |
+| **`v0.2.0` INT8** | **104.0 MB** | 0.9548 / 0.9587 / 0.9293 / 0.0173 | **0.9024 / 0.9069 / 0.8318 / 0.0385** | **0.9576 / 0.0148 / 0.5028 / 253/321 (78.8%) / 0.9862 / 0.0228** | `4.3e-4` |
+
+### Remaining known gaps
+
 - Bilinear upsampling has no CUDA backward, so the head upsamples with nearest; edges are blockier
   than the bilinear model the ONNX graph will export.
 - HRSOD is CC-BY-NC-4.0, so any checkpoint distilled against its teacher cache carries a

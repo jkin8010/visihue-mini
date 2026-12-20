@@ -51,26 +51,30 @@ Private repositories on a plan without Actions minutes have no runner: the workf
 step. In that case the gate is the local run, and the report file is the only evidence — attach it to
 the release pull request and keep the same gate names.
 
-## Unreleased v0.2 architecture milestone (`feature/v0.3-spatial-prior`)
+## `v0.2.0` Architecture & CLI Surface
 
-The `feature/v0.3-spatial-prior` branch adds two opt-in `MiniConfig` / CLI flags (both default
-`false`, keeping legacy configs and exported `[1,3,S,S] -> (mask, alpha, class)` tensor contracts
-unchanged): `--spatial-prior` (bottom-up CNN `SpatialPriorEncoder` with zero-init residual
-injection into `S/8..S`, ~0.33M params, +1.33 MB ONNX) and `--half-head-bias` (apply `mask_bias`
-only to the first half of cross-attention heads so the second half retains global vision across
-loops). Trained end-to-end (`512²` 6 epochs → `1024²` 8 epochs) with `--loops 2`, this milestone
-improves public `DIS5K-VD` (470) over `v0.1.3` (`F1 0.8876 → 0.8916`, `IoU 0.8234 → 0.8306`,
-`MAE 0.0362 → 0.0359` at `epoch-5`; `grad_MAE 0.01340 → 0.01291` at `epoch-7`).
+`v0.2.0` adds opt-in `MiniConfig` / CLI flags (all defaulting to `false`/`0` so legacy `v0.1.x`
+configs and the exported `[1, 3, S, S] -> (mask, alpha, class)` ONNX tensor contract remain
+unchanged):
 
-The `feature/v0.4-clean-matting` research branch extends this opt-in surface (all default `false`/`0`,
-exported `[1,3,S,S] -> (mask, alpha, class)` tensor contract unchanged) with: `--clean-gate`
-(semantic-dominant `ConvSgg` + bidirectional `BoundaryRef`), `--global-context` (`S/32` GAP + `d=6`
-`AsppSqueeze`), `--slots-per-class` (decoupled multi-slot `LoopedDecoder` queries pooled via 4D
-softmax-weighted max), `--bg-clean-weight` (pure-background ghost-suppression loss), `--poster-aug`
-(synthetic margin overlay negative augmentation), and `--copypaste-prob` (training-split-only
-secondary foreground union composite). Formal release gates (`G0–G6` full acceptance report) have
-not yet been archived because these branches are research milestones and have not been merged to
-`main`.
+- `--spatial-prior`: bottom-up CNN `SpatialPriorEncoder` (`S:16 -> S/8:64`, ~0.33M params) with
+  zero-init residual injection into `S/8..S`.
+- `--half-head-bias`: apply `mask_bias` only to the first half of cross-attention heads so the
+  second half keeps a global view across loops.
+- `--clean-gate`: semantic-dominant `ConvSgg` (no `+1.0` open bias) and bidirectional `BoundaryRef`
+  (`y * 2 * sigmoid(attn)`).
+- `--global-context`: `S/32` `AsppSqueeze` `d = 6` dilation and Global Average Pooling (GAP).
+- `--slots-per-class`: decoupled multi-slot `LoopedDecoder` queries pooled per class via 4D
+  softmax-weighted smooth max (`4` in `v0.2.0`).
+- `--bg-clean-weight`, `--poster-aug`, `--copypaste-prob`: teacher-guarded pure-background
+  ghost suppression (`max(alpha_target, teacher) < 0.02`), synthetic margin overlays, and
+  training-split-only secondary foreground union composites.
+
+Full `v0.2.0` `1024²` release ONNX verification (`model.onnx`, `392.9 MB`, `98.14 M` params,
+`loops = 2`): Burn vs ORT parity `rel ≤ 5.216e-6`, `dead weights: none`; official CPU G6 gate over
+41 out-of-domain real photos **PASS** (`thin 0.5095 >= 0.50`, `holes 254/321 = 0.7913 >= 0.50`,
+`core 0.9861 >= 0.95`, `soft 0.0227 <= 0.05`); W16A32 (`196.8 MB`, drift `1.2e-5`) and Per-Channel
+W8A32 (`104.0 MB`, drift `4.3e-4`) variants also pass G6.
 
 ## Record
 
