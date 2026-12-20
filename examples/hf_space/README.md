@@ -1,5 +1,5 @@
 ---
-title: visihue-mini v0.1.0
+title: visihue-mini v0.2.0
 emoji: ✂️
 colorFrom: blue
 colorTo: gray
@@ -11,14 +11,14 @@ license: other
 short_description: 1024x1024 High-Frequency Matting via ONNX Runtime
 ---
 
-# visihue-mini v0.1.0 — Online Demo (Hugging Face Spaces & ModelScope Studios)
+# visihue-mini v0.2.0 — Online Demo (Hugging Face Spaces & ModelScope Studios)
 
 [![Hugging Face Models](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Models-FFD21E.svg)](https://huggingface.co/jkin8010/visihue-mini)
 [![Hugging Face Spaces](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Spaces-FFD21E.svg)](https://huggingface.co/spaces/jkin8010/visihue-mini)
 [![ModelScope Models](https://img.shields.io/badge/ModelScope-Models-624AFF.svg)](https://modelscope.cn/models/jkin8010/visihue-mini)
 [![ModelScope Studios](https://img.shields.io/badge/ModelScope-Studios-624AFF.svg)](https://modelscope.cn/studios/jkin8010/visihue-mini)
 
-Interactive Gradio demo for **visihue-mini v0.1.0** (`1024 × 1024` looped DINOv3 + 6-scale high-frequency BiRef matting) running purely on **ONNX Runtime** (`model_fp16.onnx` / `model_int8_w8a32.onnx` / `model.onnx`).
+Interactive Gradio demo for **visihue-mini v0.2.0** (`1024 × 1024` multi-slot looped DINOv3 + `SpatialPriorEncoder` + 6-scale clean-gated BiRef matting) running purely on **ONNX Runtime** (`model_fp16.onnx` / `model_int8_w8a32.onnx` / `model.onnx`).
 
 ## Run locally
 

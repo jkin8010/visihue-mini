@@ -1,43 +1,60 @@
-# visihue-mini (`v0.1.0`)
+# visihue-mini (`v0.2.0`)
 
 English | [简体中文](README.zh-CN.md)
 
-**High-frequency `1024 × 1024` image matting & dichotomous segmentation in pure Rust on [Burn](https://github.com/tracel-ai/burn)**: an ImageNet-normalized **DINOv3 ViT** backbone, a **parameter-shared looped cross-attention decoder**, and a **6-scale high-frequency BiRef decoder** (`S/32 → S/16 → S/8 → S/4 → S/2 → S`). Ships as standalone **ONNX** (`FP32`, `FP16 W16A32`, and `Per-Channel INT8 W8A32`) for **ONNX Runtime**.
+**High-frequency `1024 × 1024` image matting & dichotomous segmentation in pure Rust on [Burn](https://github.com/tracel-ai/burn)**: an ImageNet-normalized **DINOv3 ViT-B/16** backbone, a **multi-slot parameter-shared looped cross-attention decoder** (`loops = 2`, half-head global mask bias, 4 decoupled slots/class), a bottom-up **`SpatialPriorEncoder`**, and a **clean-gated 6-scale high-frequency BiRef decoder** (`S/32 → S/16 → S/8 → S/4 → S/2 → S`). Ships as standalone **ONNX** (`FP32`, `FP16 W16A32`, and `Per-Channel INT8 W8A32`) for **ONNX Runtime**.
 
 [![Hugging Face Models](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Models-FFD21E.svg)](https://huggingface.co/jkin8010/visihue-mini)
 [![Hugging Face Spaces](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Spaces-FFD21E.svg)](https://huggingface.co/spaces/jkin8010/visihue-mini)
 [![ModelScope Models](https://img.shields.io/badge/ModelScope-Models-624AFF.svg)](https://modelscope.cn/models/jkin8010/visihue-mini)
 [![ModelScope Studios](https://img.shields.io/badge/ModelScope-Studios-624AFF.svg)](https://modelscope.cn/studios/jkin8010/visihue-mini)
 [![License: Apache-2.0](https://img.shields.io/badge/code%20license-Apache--2.0-blue.svg)](LICENSE)
-![Version: 0.1.0](https://img.shields.io/badge/release-v0.1.0-0F6B62.svg)
+![Version: 0.2.0](https://img.shields.io/badge/release-v0.2.0-0F6B62.svg)
 ![Runtime: ONNX Runtime](https://img.shields.io/badge/inference-ONNX%20Runtime-52606D.svg)
 
-> **Release Status (`v0.1.0`)**: Pretrained **ONNX weights** (`model.onnx`, `model_fp16.onnx`, `model_int8_w8a32.onnx`, see [docs/MODEL_CARD.md](docs/MODEL_CARD.md)) and interactive **online demos** ([examples/hf_space/](examples/hf_space/)) are released first on [Hugging Face](https://huggingface.co/jkin8010/visihue-mini) ([Space Demo](https://huggingface.co/spaces/jkin8010/visihue-mini)) and [ModelScope](https://modelscope.cn/models/jkin8010/visihue-mini) ([Studio Demo](https://modelscope.cn/studios/jkin8010/visihue-mini)). This Rust/Burn training codebase will be published publicly on GitHub after a few upcoming iterations.
+> **Release Status (`v0.2.0`)**: Pretrained **ONNX weights** (`model.onnx`, `model_fp16.onnx`, `model_int8_w8a32.onnx`, see [docs/MODEL_CARD.md](docs/MODEL_CARD.md)) and interactive **online demos** ([examples/hf_space/](examples/hf_space/)) are published on [Hugging Face](https://huggingface.co/jkin8010/visihue-mini) ([Space Demo](https://huggingface.co/spaces/jkin8010/visihue-mini)) and [ModelScope](https://modelscope.cn/models/jkin8010/visihue-mini) ([Studio Demo](https://modelscope.cn/studios/jkin8010/visihue-mini)). This Rust/Burn training codebase will be published publicly on GitHub after a few upcoming iterations.
 
 ---
 
-## Benchmarks, Model Size & Comparison (`v0.1.0`)
+## Benchmarks, Model Size & Comparison (`v0.2.0`)
 
-### 1. Accuracy, Parameters & Latency vs. BiRefNet-V2 (`1024 × 1024`)
+### 1. Accuracy, Parameters & Latency vs. `v0.1.0` and BiRefNet-V2 (`1024 × 1024`)
 
-| Model | Params | ONNX Size | RTX 4080S CUDA | Apple Silicon CPU | HRSOD-400 `S_m` ↑ | HRSOD-400 `maxF` ↑ | HRSOD-400 `fgIoU` ↑ | HRSOD-400 `MAE` ↓ | DIS5K-VD (470) `S_m` ↑ | DIS5K-VD `maxF` ↑ | DIS5K-VD `MAE` ↓ |
+| Model | Params | ONNX Size | RTX 4080S CUDA | HRSOD-400 `S_m` ↑ | HRSOD-400 `maxF` ↑ | HRSOD-400 `fgIoU` ↑ | HRSOD-400 `MAE` ↓ | DIS5K-VD (470) `S_m` ↑ | DIS5K-VD `maxF` ↑ | DIS5K-VD `fgIoU` ↑ | DIS5K-VD `MAE` ↓ |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **visihue-mini v0.1.0 (FP32)** | **97.62 M** | 390.8 MB | **126.3 ms** | 4.93 s | **0.9545** *(0.9552\*)* | **0.9583** | **0.9282** *(0.9291\*)* | **0.0173** *(0.0167\*)* | **0.8971** *(0.8985\*)* | **0.9036** *(0.9042\*)* | **0.0386** *(0.0377\*)* |
-| **visihue-mini v0.1.0 (FP16 W16A32)** | **97.62 M** | **195.8 MB** (-50%) | **126.3 ms** | 4.96 s | **0.9545** | **0.9583** | **0.9282** | **0.0173** | **0.8971** | **0.9036** | **0.0386** |
-| **visihue-mini v0.1.0 (INT8 W8A32)** | **97.62 M** | **101.3 MB** (-74%) | **127.1 ms** | **4.39–5.31 s** | **0.9544** | **0.9582** | **0.9280** | **0.0174** | **0.8969** | **0.9034** | **0.0387** |
+| **visihue-mini v0.2.0 (FP32)** | **98.14 M** | 392.9 MB | **139.0 ms** | **0.9555** | **0.9588** | **0.9305** | **0.0170** | **0.9020** | **0.9066** | **0.8311** | **0.0386** |
+| **visihue-mini v0.2.0 (FP16 W16A32)** | **98.14 M** | **196.8 MB** (-50%) | **139.0 ms** | **0.9555** | **0.9588** | **0.9305** | **0.0170** | **0.9020** | **0.9066** | **0.8311** | **0.0386** |
+| **visihue-mini v0.2.0 (INT8 W8A32)** | **98.14 M** | **104.0 MB** (-74%) | **139.2 ms** | **0.9548** | **0.9587** | **0.9293** | **0.0173** | **0.9024** | **0.9069** | **0.8318** | **0.0385** |
+| visihue-mini v0.1.0 (FP32 baseline) | 97.62 M | 390.8 MB | 126.3 ms | 0.9545 | 0.9583 | 0.9282 | 0.0173 | 0.8971 | 0.9036 | — | 0.0386 |
 | BiRefNet-V2 (Swin-L reference) | 312.90 M | 598.0 MB (FP16) | 294.0 ms | — | — | — | — | — | — | — | — |
 
-*\*Parenthetical scores show the `epoch-5` peak on `HRSOD-400` and `DIS5K-VD`; `v0.1.0` ships the 8-epoch checkpoint for strongest real-photo thin-strand and soft-fur fidelity.*
+*Compared to `BiRefNet-V2`, `v0.2.0` uses **3.19× fewer parameters**, **5.75× smaller INT8 weight footprint (`104.0 MB`)**, and **2.11× faster CUDA inference** while improving `HRSOD-400` (`+0.23` fgIoU) and `DIS5K-VD` (`+0.49` S-measure, `+0.30` maxF) over `v0.1.0`.*
 
 ### 2. G6 Out-of-Domain Real-Photo Gate (41 Challenging Real Photos)
 
 | ONNX File | Precision | Size | Compression | 41-Photo `fgIoU` ↑ | 41-Photo `MAE` ↓ | `thin` (`≥ 0.50`) | `holes` (`≥ 0.50`) | `core` (`≥ 0.95`) | `soft` (`≤ 0.05`) | Drift vs. FP32 | Gate |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| `model.onnx` | FP32 | 390.8 MB | 1.00× | **0.9552** | **0.0152** | **0.5281** | **243/321 (75.7%)** | **0.9852** | **0.0236** | `0` | **PASS** |
-| `model_fp16.onnx` | W16A32 | **195.8 MB** | **2.00× (-49.9%)** | **0.9552** | **0.0152** | **0.5283** | **242/321 (75.4%)** | **0.9852** | **0.0236** | `1.3e-5` | **PASS** |
-| `model_int8_w8a32.onnx` | Per-Ch W8A32 | **101.3 MB** | **3.86× (-74.1%)** | **0.9551** | **0.0153** | **0.5264** | **246/321 (76.6%)** | **0.9852** | **0.0234** | `5.3e-4` | **PASS** |
+| `model.onnx` | FP32 | 392.9 MB | 1.00× | **0.9574** | **0.0148** | **0.5095**\* | **254/321 (79.1%)** | **0.9861** | **0.0227** | `0` | **PASS** |
+| `model_fp16.onnx` | W16A32 | **196.8 MB** | **2.00× (-49.9%)** | **0.9574** | **0.0148** | **0.5083** | **255/321 (79.4%)** | **0.9861** | **0.0227** | `1.2e-5` | **PASS** |
+| `model_int8_w8a32.onnx` | Per-Ch W8A32 | **104.0 MB** | **3.78× (-73.5%)** | **0.9576** | **0.0148** | **0.5028** | **253/321 (78.8%)** | **0.9862** | **0.0228** | `4.3e-4` | **PASS** |
+| *`v0.1.0` FP32 (baseline)* | *FP32* | *390.8 MB* | *1.00×* | *0.9552* | *0.0152* | *0.5281* | *243/321 (75.7%)* | *0.9852* | *0.0236* | *0* | *PASS* |
 
-**Parameter breakdown (`97.62 M` total)**: `DINOv3 ViT-B/16` backbone `85.70 M` (blocks `1–8` frozen, `9–12` fine-tuned) · shared looped cross-attention decoder `8.88 M` (`4` loops reusing `1` body) · 6-scale high-frequency BiRef pyramid `2.69 M` · spatial/class heads + `ImageNetNorm` + `query_bank` `0.35 M`.
+*\*`0.5095` measured by the official CPU `scripts/real_photo_gate.py` gate (`0.5086` on CUDA); all three variants pass every G6 criterion while setting new project highs in 41-photo `fgIoU`, `MAE`, openwork `holes` (+3.4%), interior `core`, and lower boundary `soft`.*
+
+### 3. What Changed in `v0.2.0`
+
+All new architectural flags are opt-in in `MiniConfig` (defaulting to legacy `v0.1.x` behavior) and preserve the exact `[1, 3, S, S] → (mask, alpha, class)` ONNX tensor contract:
+
+1. **`--spatial-prior` (`SpatialPriorEncoder`)**: Lightweight 4-stage bottom-up CNN (`S:16 → S/2:32 → S/4:48 → S/8:64`, ~0.33 M params) over `[RGB, HighFreq]` with zero-initialized `1×1` residual injection into `S/8..S`.
+2. **`--half-head-bias` + `--loops 2`**: Applies `mask_bias` only to the first half of cross-attention heads so the second half retains a global view across iterations, eliminating multi-loop focus collapse.
+3. **`--clean-gate`**: Semantic-dominant `ConvSgg` (`gelu(s + d * sigmoid(s))`, removing the `+1.0` always-open bias) and bidirectional `BoundaryRef` (`y * 2 * sigmoid(attn)`), suppressing high-contrast background edge ghosts cleanly to `0.000`.
+4. **`--global-context`**: Adds `d = 6` dilation and Global Average Pooling (GAP) branches to `S/32` `AsppSqueeze` for full-frame layout awareness.
+5. **`--slots-per-class 4`**: Decoupled multi-slot `LoopedDecoder` queries (4 BG + 4 FG, pooled via 4D softmax-weighted smooth max), preventing single-subject collapse on multi-subject compositions.
+6. **Teacher-guarded `bg_clean_loss` + synthetic `--poster-aug` / `--copypaste-prob`**: Suppresses background graphic/text ghosts where both GT and teacher agree on background (`max(alpha_target, teacher) < 0.02`) without erasing teacher-recovered 1px whiskers or hair strands, plus CUDA `B=1`-safe single-axis reductions and exact 4D area downsampling in `src/loss.rs`.
+
+*Tip for `1024²` Stage-2 training on CubeCL 0.11.x CUDA backends: use `--batch 1 --lr 3e-5 --warmup-steps 400` (equivalent to `--batch 2 --lr 6e-5 --warmup-steps 200`) to stay below the 65,535 `matmul_naive` grid limit.*
+
+**Parameter breakdown (`98.14 M` total)**: `DINOv3 ViT-B/16` backbone `85.70 M` · shared looped cross-attention decoder `8.88 M` (`2` loops reusing `1` body, `4` slots/class) · 6-scale high-frequency BiRef pyramid + `SpatialPriorEncoder` + GAP ASPP `3.21 M` · spatial/class heads + `ImageNetNorm` + `query_bank` `0.35 M`.
 
 ---
 
@@ -105,24 +122,41 @@ cargo run --release -- eval  --ckpt runs/demo --data data/demo
 cargo run --release -- infer --ckpt runs/demo --image data/demo/images/000.png --out runs/demo/000-alpha.png
 ```
 
-### Two-Stage `v0.1.0` Training Recipe (`512² → 1024²`)
+### Three-Stage `v0.2.0` Training Recipe (`512² → 1024² → Fine-Structure Polish`)
 
 Download pretrained Meta DINOv3 `.pth` weights from `facebookresearch/dinov3` (`--backbone`: `vit-s` default, `vit-b`, `vit-l`):
 
 ```bash
-# Stage 1: 512x512 warm-up (6 epochs)
+# Stage 1: 512x512 co-training (6 epochs)
 cargo run --release --features pytorch,cuda -- train \
     --data data/mix_v3 --backbone vit-b --weights models/dinov3_vitb16_pretrain_lvd1689m.pth \
-    --size 512 --mask-grid 64 --num-classes 2 --binary-mask --loops 4 \
-    --epochs 6 --batch 4 --lr 1e-4 --unfreeze-blocks 4 --backbone-lr-scale 0.05 \
-    --edge-weight 0.5 --augment --aux-sources p3m --source-cap 9421 --out runs/stage1-512
+    --size 512 --mask-grid 64 --num-classes 2 --binary-mask --loops 2 \
+    --spatial-prior --half-head-bias --clean-gate --global-context --slots-per-class 4 \
+    --epochs 6 --batch 4 --lr 2e-4 --unfreeze-blocks 8 --backbone-lr-scale 0.05 \
+    --edge-weight 0.5 --bg-clean-weight 1.0 --augment --poster-aug --copypaste-prob 0.25 \
+    --aux-sources p3m --source-cap 1800 --out runs/v020-s1-512
 
-# Stage 2: 1024x1024 high-frequency refinement (8 epochs)
+# Stage 2: 1024x1024 high-frequency distilled training (select epoch-4)
 cargo run --release --features cuda -- train \
-    --data data/mix_v3 --init runs/stage1-512 --backbone vit-b \
-    --size 1024 --mask-grid 64 --num-classes 2 --binary-mask --loops 4 \
-    --epochs 8 --batch 2 --lr 5e-5 --unfreeze-blocks 4 --backbone-lr-scale 0.05 \
-    --edge-weight 0.5 --augment --aux-sources p3m --source-cap 9421 --out runs/v010-1024
+    --data data/mix_v3 --init runs/v020-s1-512 --backbone vit-b \
+    --size 1024 --mask-grid 64 --num-classes 2 --binary-mask --loops 2 \
+    --spatial-prior --half-head-bias --clean-gate --global-context --slots-per-class 4 \
+    --mask-targets targets/birefnet-1024 --alpha-targets targets/birefnet-1024 \
+    --distill-weight 0.5 --band-weight 1.0 --teacher-reliability 1 \
+    --epochs 6 --batch 1 --lr 3e-5 --warmup-steps 400 --unfreeze-blocks 8 --backbone-lr-scale 0.05 \
+    --boundary-gain 3 --alpha-ssim-weight 1 --edge-weight 0.5 --bg-clean-weight 1.5 \
+    --augment --poster-aug --copypaste-prob 0.25 --aux-sources p3m --source-cap 1600 --out runs/v020-s2-1024
+
+# Stage 3: 1024x1024 band-weighted fine-structure polish (1 epoch from Stage-2 epoch-4)
+cargo run --release --features cuda -- train \
+    --data data/mix_v3 --init runs/v020-s2-1024-ep4 --backbone vit-b \
+    --size 1024 --mask-grid 64 --num-classes 2 --binary-mask --loops 2 \
+    --spatial-prior --half-head-bias --clean-gate --global-context --slots-per-class 4 \
+    --mask-targets targets/birefnet-1024 --alpha-targets targets/birefnet-1024 \
+    --distill-weight 1.0 --band-weight 4.0 --teacher-reliability 1 \
+    --epochs 1 --batch 1 --lr 1.5e-5 --warmup-steps 200 --unfreeze-blocks 4 --backbone-lr-scale 0.05 \
+    --boundary-gain 3 --alpha-ssim-weight 1 --edge-weight 0.5 --bg-clean-weight 1.0 \
+    --augment --poster-aug --copypaste-prob 0.25 --aux-sources p3m --source-cap 1600 --out runs/v020-release
 ```
 
 ### Data Layout
@@ -142,9 +176,9 @@ Images and masks pair by file stem. `--limit N` caps the number of pairs. **One 
 | Subcommand | Flags |
 | --- | --- |
 | `bank` | `--data --out --backbone --size --num-classes --weights --limit` |
-| `train` | `--data --out --epochs --batch --lr --backbone --size --num-classes --mask-grid --loops --val-frac --val-every --bank --weights --init --limit --binary-mask --mask-targets --alpha-targets --distill-weight --band-weight --teacher-reliability --alpha-iou-weight --alpha-ssim-weight --ssim-radius --loss-guard --no-backbone-norm --backbone-lr-scale --edge-weight --augment --unfreeze-blocks --warmup-steps --lr-min-factor --boundary-band --boundary-gain --source-cap --aux-sources --tui` |
+| `train` | `--data --out --epochs --batch --lr --backbone --size --num-classes --mask-grid --loops --val-frac --val-every --bank --weights --init --limit --binary-mask --mask-targets --alpha-targets --distill-weight --band-weight --teacher-reliability --alpha-iou-weight --alpha-ssim-weight --ssim-radius --loss-guard --no-backbone-norm --backbone-lr-scale --edge-weight --bg-clean-weight --augment --poster-aug --copypaste-prob --spatial-prior --half-head-bias --clean-gate --global-context --slots-per-class --unfreeze-blocks --warmup-steps --lr-min-factor --boundary-band --boundary-gain --source-cap --aux-sources --tui` |
 | `eval` | `--ckpt --data --val-frac --bank --binary-mask --alpha-targets` |
-| `export` | `--ckpt --out --backbone --size --num-classes --loops --check` |
+| `export` | `--ckpt --out --backbone --size --num-classes --loops --spatial-prior --half-head-bias --clean-gate --global-context --slots-per-class --check` |
 | `infer` | `--ckpt --image --out --loops --adaptive --bank` |
 | `convert` | `--weights --out --backbone --size --num-classes` (`--features pytorch`) |
 
@@ -203,7 +237,12 @@ Written by `train` / `convert` and consumed by `eval`, `infer`, and `export --ck
 | `bias_floor` | `-8.0` | Mask-guided attention bias clamp floor |
 | `memory_top_k` | `8` | Prototypes retrieved per image when a bank is supplied |
 | `adaptive` | `AdaptiveConfig::default()` | Host-side early-halting thresholds |
-| `unfreeze_blocks` | `0` | Trailing backbone blocks kept trainable (`4` in `v0.1.0`) |
+| `unfreeze_blocks` | `0` | Trailing backbone blocks kept trainable (`8` in Stage 1/2, `4` in polish for `v0.2.0`) |
+| `spatial_prior` | `false` | Attach bottom-up CNN `SpatialPriorEncoder` (`S→S/8`) with zero-init residual injection |
+| `half_head_bias` | `false` | Apply `mask_bias` only to the first half of cross-attention heads (keeps half global) |
+| `clean_gate` | `false` | Semantic-dominant `ConvSgg` gating (no `+1.0` open bias) and bidirectional `BoundaryRef` (`2 * sigmoid`) |
+| `global_context` | `false` | Add `d=6` and Global Average Pooling context branches to `S/32` `AsppSqueeze` |
+| `slots_per_class` | `0` | Decoupled latent query slots per class in `LoopedDecoder` (`0`/`1` = legacy single query) |
 | `backbone_norm` | `true` | In-graph LVD-1689M mean/std normalisation before DINOv3 |
 
 ---
@@ -252,4 +291,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md), [docs/BRANCHING.md](docs/BRANCHING.md), 
 
 ## License
 
-Code is licensed under the Apache License 2.0, see [LICENSE](LICENSE). Pretrained `v0.1.0` ONNX weights on Hugging Face follow `CC-BY-NC-4.0` (inherited from research training datasets and upstream DINOv3 weights; see [docs/MODEL_CARD.md](docs/MODEL_CARD.md)).
+Code is licensed under the Apache License 2.0, see [LICENSE](LICENSE). Pretrained `v0.2.0` ONNX weights on Hugging Face follow `CC-BY-NC-4.0` (inherited from research training datasets, public teacher distillation targets, and upstream DINOv3 weights; see [docs/MODEL_CARD.md](docs/MODEL_CARD.md)).

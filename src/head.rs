@@ -52,16 +52,59 @@ impl Heads {
         spatial: Tensor<4>,
         out_size: [usize; 2],
     ) -> Tensor<4> {
+        self.mask_logits_slotted(queries, spatial, out_size, 1)
+    }
+
+    /// Query-to-mask readout supporting `slots_per_class >= 1` decoupled latent slots per class.
+    ///
+    /// When `slots_per_class > 1`, `queries` has shape `[B, C * M, D]`; per-slot logits are
+    /// reshaped to 4D `[B, C, M, H * W]` and aggregated over `M` via smooth softmax-weighted
+    /// max pooling so multiple foreground objects can lock onto distinct slots without altering
+    /// the `[B, C, out_h, out_w]` output contract.
+    pub fn mask_logits_slotted(
+        &self,
+        queries: Tensor<3>,
+        spatial: Tensor<4>,
+        out_size: [usize; 2],
+        slots_per_class: usize,
+    ) -> Tensor<4> {
         let [b, lq, _] = queries.dims();
         let [_, feat, h, w] = spatial.dims();
+        let m = slots_per_class.max(1);
+        debug_assert!(lq.is_multiple_of(m));
+        let num_classes = lq / m;
         let q = self.query_proj.forward(queries);
         let field = spatial.reshape([b, feat, h * w]);
-        let logits = q.matmul(field).reshape([b, lq, h, w]);
+        let raw = q.matmul(field);
+        let logits = if m == 1 {
+            raw.reshape([b, num_classes, h, w])
+        } else {
+            let slotted = raw.reshape([b, num_classes, m, h * w]);
+            let weights = activation::softmax(slotted.clone(), 2);
+            (slotted * weights)
+                .sum_dim(2)
+                .reshape([b, num_classes, h, w])
+        };
         upsample(logits, out_size[0], out_size[1])
     }
 
     pub fn class_logits(&self, queries: Tensor<3>) -> Tensor<3> {
-        self.class_head.forward(queries)
+        self.class_logits_slotted(queries, 1)
+    }
+
+    /// Per-class query classification logits, averaging across slots when `slots_per_class > 1`
+    /// so the exported `[B, C, C]` contract stays unchanged.
+    pub fn class_logits_slotted(&self, queries: Tensor<3>, slots_per_class: usize) -> Tensor<3> {
+        let raw = self.class_head.forward(queries);
+        let m = slots_per_class.max(1);
+        if m == 1 {
+            return raw;
+        }
+        let [b, lq, c] = raw.dims();
+        let num_classes = lq / m;
+        raw.reshape([b, num_classes, m, c])
+            .mean_dim(2)
+            .reshape([b, num_classes, c])
     }
 }
 
@@ -99,13 +142,80 @@ pub fn pad_bias(bias: Tensor<4>, extra: usize) -> Tensor<4> {
 }
 
 /// Mask-guided attention prior: softmax over classes, resized to the token grid, log-scaled and
-/// clamped to `[floor, 0]`. `[B, Lq, H, W] -> [B, 1, Lq, S]`.
+/// clamped to `[floor, 0]`. `[B, C, H, W] -> [B, 1, C, S]`.
 pub fn mask_bias(mask_logits: Tensor<4>, grid: usize, tau: f32, floor: f32) -> Tensor<4> {
-    let [b, lq, _, _] = mask_logits.dims();
+    mask_bias_slotted(mask_logits, grid, tau, floor, 1)
+}
+
+/// Slotted mask-guided attention prior: replicates each class's spatial bias across its `M`
+/// slots while keeping every intermediate tensor 4D (`[B, 1, C * M, S]`).
+pub fn mask_bias_slotted(
+    mask_logits: Tensor<4>,
+    grid: usize,
+    tau: f32,
+    floor: f32,
+    slots_per_class: usize,
+) -> Tensor<4> {
+    let [b, c, _, _] = mask_logits.dims();
+    let m = slots_per_class.max(1);
     let probs = activation::softmax(mask_logits, 1);
     let small = upsample(probs, grid, grid);
-    let flat = small.reshape([b, lq, grid * grid]);
-    (flat.add_scalar(1e-4).log() * tau)
-        .clamp(floor, 0.0)
-        .reshape([b, 1, lq, grid * grid])
+    let s = grid * grid;
+    let clamped = (small.reshape([b, c, s]).add_scalar(1e-4).log() * tau).clamp(floor, 0.0);
+    if m == 1 {
+        clamped.reshape([b, 1, c, s])
+    } else {
+        clamped
+            .reshape([b, c, 1, s])
+            .expand([b, c, m, s])
+            .reshape([b, 1, c * m, s])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use burn::tensor::TensorData;
+
+    #[test]
+    fn slot_layout_is_class_major_across_readouts() {
+        let device = Device::default();
+        let (b, c, m, d, feat) = (1, 3, 2, 6, 4);
+        let lq = c * m;
+        let heads = Heads::new(d, feat, c, &device);
+
+        // Class-major slotted queries [b, c*m, d] -> [b, c, h, w] & [b, c, c]
+        let q_vals: Vec<f32> = (0..b * lq * d)
+            .map(|i| ((i * 13) % 29) as f32 / 29.0)
+            .collect();
+        let queries = Tensor::<3>::from_data(TensorData::new(q_vals, [b, lq, d]), &device);
+        let spatial = Tensor::<4>::ones([b, feat, 4, 4], &device);
+
+        let masks = heads.mask_logits_slotted(queries.clone(), spatial, [8, 8], m);
+        assert_eq!(masks.dims(), [b, c, 8, 8]);
+        let cls = heads.class_logits_slotted(queries, m);
+        assert_eq!(cls.dims(), [b, c, c]);
+
+        // Verify class-major replication in mask_bias_slotted: rows c*m..(c+1)*m must be identical.
+        let mut ml = vec![-2.0f32; b * c * 4 * 4];
+        for cls_idx in 0..c {
+            ml[cls_idx * 16 + cls_idx] = 4.0;
+        }
+        let mask_logits = Tensor::<4>::from_data(TensorData::new(ml, [b, c, 4, 4]), &device);
+        let bias = mask_bias_slotted(mask_logits, 4, 0.5, -8.0, m);
+        assert_eq!(bias.dims(), [b, 1, lq, 16]);
+        let data: Vec<f32> = bias.into_data().try_to_vec::<f32>().unwrap();
+        for cls_idx in 0..c {
+            let row0 = &data[(cls_idx * m) * 16..(cls_idx * m + 1) * 16];
+            for slot in 1..m {
+                let row_s = &data[(cls_idx * m + slot) * 16..(cls_idx * m + slot + 1) * 16];
+                assert_eq!(row0, row_s, "class {cls_idx} slot {slot} diverged");
+            }
+        }
+        assert_ne!(
+            &data[0..16],
+            &data[m * 16..(m + 1) * 16],
+            "distinct classes must carry distinct spatial priors"
+        );
+    }
 }
